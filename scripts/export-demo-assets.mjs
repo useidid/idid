@@ -181,8 +181,8 @@ async function renderSocialPreview(browser, assetsDir, locale = 'en') {
     ? '汇总你的所有 AI 对话，随时回顾与复盘'
     : 'A local work log &amp; review tool for all your AI coding agents.';
   const metaHtml = isZh
-    ? '100% 本地 &nbsp;·&nbsp; 零 API Key &nbsp;·&nbsp; 内置 MCP'
-    : '100% Local &nbsp;·&nbsp; Zero API Keys &nbsp;·&nbsp; Built-in MCP';
+    ? '100% 本地 &nbsp;·&nbsp; 多机汇总 &nbsp;·&nbsp; 内置 MCP'
+    : '100% Local &nbsp;·&nbsp; Multi-Machine &nbsp;·&nbsp; Built-in MCP';
   const context = await browser.newContext({
     viewport: { width: 1280, height: 640 },
     deviceScaleFactor: 2,

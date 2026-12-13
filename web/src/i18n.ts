@@ -104,7 +104,7 @@ const BUILTIN_PLUGIN_COPY: Record<string, { zhName: string; enName: string; zhDe
   },
   'self-mirror': {
     zhName: '协作习惯复盘',
-    enName: 'Collaboration Mirror',
+    enName: 'Collaboration Review',
     zhDesc: '只读你亲手发出的提问，温和盘点近期与 AI 协作的表达与分工习惯。',
     enDesc: 'Review only your own prompts to spot collaboration patterns and practical ways to work smoother with AI.',
   },

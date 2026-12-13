@@ -448,7 +448,7 @@ export function RunConfirmModal({
         (opt) => !runningJobs.some((j) => (j.targetKey ?? j.pluginId) === opt.id),
       );
       if (runnable.length === 0) {
-        return bi('全部 4 个洞察视角已在运行中', 'All 4 insight lenses are already running.');
+        return bi('全部 4 个洞察视角已在运行中', 'All 4 insight perspectives are already running.');
       }
       return null;
     }
@@ -568,7 +568,7 @@ export function RunConfirmModal({
           ? insightScope === 'all'
             ? bi(
                 `分析范围：${rangeText}。并行生成全部 4 个复盘视角（习惯与规则、时间与投入、决策与取舍、卡点与作息），各自独立入库。`,
-                `Range: ${rangeText}. Runs all 4 reflection lenses in parallel (Habits & Rules, Time & Focus, Decisions & Trade-offs, Blockers & Habits).`,
+                `Range: ${rangeText}. Runs all 4 review perspectives in parallel (Habits & Rules, Time & Focus, Decisions & Trade-offs, Blockers & Habits).`,
               )
             : bi(
                 `分析范围：${rangeText}。${activeInsightOpt.zhDesc}`,
@@ -778,7 +778,7 @@ export function RunConfirmModal({
                       style={{ height: 24, fontSize: 11.5, padding: '0 9px' }}
                       onClick={() => setInsightScope('all')}
                     >
-                      {bi('全部 4 个视角', 'All 4 Lenses')}
+                      {bi('全部 4 个视角', 'All 4 Perspectives')}
                     </button>
                   </div>
                 </div>

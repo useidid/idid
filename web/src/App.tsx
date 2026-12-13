@@ -546,8 +546,8 @@ export function App() {
       if (ids.length > 1) {
         showToast(
           errors.length > 0
-            ? bi(`已并行启动 ${started.length} 个洞察视角（${errors.length} 个跳过）`, `Started ${started.length} insight lenses (${errors.length} skipped)`)
-            : bi(`已并行启动全部 ${started.length} 个洞察视角`, `Started all ${started.length} insight lenses in parallel`),
+            ? bi(`已并行启动 ${started.length} 个洞察视角（${errors.length} 个跳过）`, `Started ${started.length} insight perspectives (${errors.length} skipped)`)
+            : bi(`已并行启动全部 ${started.length} 个洞察视角`, `Started all ${started.length} insight perspectives in parallel`),
         );
       }
     } else if (errors.length > 0) {

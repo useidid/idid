@@ -719,7 +719,7 @@ export function TodayPage({
             <div className="onboarding-step">
               <span className="onboarding-num num">1</span>
               <span>
-                {bi(`已读取本机 ${totalSessions} 场对话，不用配 Key，可直接去 `, `Indexed ${totalSessions} local sessions — no API key needed. Open `)}
+                {bi(`已读取本机 ${totalSessions} 场对话，可直接去 `, `Indexed ${totalSessions} local sessions. Open `)}
                 <button
                   type="button"
                   className="onboarding-link"
@@ -916,8 +916,8 @@ export function TodayPage({
             )}
             <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 2 }}>
               {bi(
-                '全部数据仅存在本机 SQLite，无需 API Key；每读完一个工具页面会自动刷新。',
-                '100% local SQLite with zero API key required — your board will refresh automatically as each agent finishes.',
+                '全部数据仅存在本机 SQLite，每读完一个工具页面会自动刷新。',
+                '100% local SQLite — your board will refresh automatically as each agent finishes.',
               )}
             </div>
           </section>
@@ -928,8 +928,8 @@ export function TodayPage({
             </div>
             <div style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.65 }}>
               {bi(
-                'idid 会自动读取本机 Claude Code、Codex、Antigravity、OpenCode、DeepSeek Harness 与 Pi 的会话记录，全部存在本地 SQLite，无需 API Key。',
-                'idid automatically reads local session logs from Claude Code, Codex, Antigravity, OpenCode, DeepSeek Harness, and Pi — 100% local SQLite, zero API key required.',
+                'idid 会自动读取本机 Claude Code、Codex、Antigravity、OpenCode、DeepSeek Harness 与 Pi 的会话记录，全部存在本地 SQLite。',
+                'idid automatically reads local session logs from Claude Code, Codex, Antigravity, OpenCode, DeepSeek Harness, and Pi into a single local SQLite database.',
               )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 4 }}>

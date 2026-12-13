@@ -18,14 +18,14 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181B?style=flat-square" /></a>
-  <img alt="Node >= 22.16" src="https://img.shields.io/badge/node-%3E%3D22.16-2563EB?style=flat-square" />
+  <img alt="Node 22.16+" src="https://img.shields.io/badge/node-22.16%2B-2563EB?style=flat-square" />
   <img alt="100% 本地" src="https://img.shields.io/badge/100%25-local-169A64?style=flat-square" />
   <img alt="零运行时依赖" src="https://img.shields.io/badge/runtime%20deps-0-52525B?style=flat-square" />
 </p>
 
 ---
 
-`idid` 把你分散在多台机器、多个 AI 编程助手里的历史会话，100% 在本地汇总进一个 SQLite 数据库。**不需要任何 API Key**，装好就能看今天做了什么、日/周/月日历、按仓库分布、12 周热力图、完整交接上下文，还能直接当本地 MCP Server 给你的 AI 用。接入本机已有的 CLI 助手（`claude`、`codex`、`agy`）后，还能一键「归类新对话」、「整理全部事情」，在独立的「报告」空间生成并回看日报/周报/月报或自定义区间报告，以及 4 个视角的深度复盘——每条结论都带可点击的原文链接，直接跳回当时原话。
+`idid` 把你分散在多台机器、多个 AI 编程助手里的历史会话，100% 在本地汇总进一个 SQLite 数据库。装好就能直接看今天做了什么、日/周/月日历、按仓库分布、12 周热力图、完整交接上下文，还能直接当本地 MCP Server 给你的 AI 用。接入本机已有的 CLI 助手（`claude`、`codex`、`agy`）后，还能一键「归类新对话」、「整理全部事情」，在独立的「报告」空间生成并回看日报/周报/月报或自定义区间报告，以及 4 个视角的深度复盘——每条结论都带可点击的原文链接，直接跳回当时原话。
 
 ## 界面预览
 

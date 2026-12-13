@@ -4,6 +4,7 @@ web/node_modules/
 web/dist/
 dist/
 coverage/
+*.tsbuildinfo
 
 # Local SQLite databases, mirrors & user data (never commit!)
 .idid/

@@ -2,7 +2,7 @@
   "name": "useidid",
   "version": "0.1.0",
   "license": "MIT",
-  "description": "Local-first work logbook & reflection mirror for all your AI coding agents.",
+  "description": "Local-first work log & review tool for all your AI coding agents.",
   "repository": {
     "type": "git",
     "url": "https://github.com/useidid/idid.git"

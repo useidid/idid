@@ -18,14 +18,14 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181B?style=flat-square" /></a>
-  <img alt="Node >= 22.16" src="https://img.shields.io/badge/node-%3E%3D22.16-2563EB?style=flat-square" />
+  <img alt="Node 22.16+" src="https://img.shields.io/badge/node-22.16%2B-2563EB?style=flat-square" />
   <img alt="100% Local" src="https://img.shields.io/badge/100%25-local-169A64?style=flat-square" />
   <img alt="Zero Runtime Dependencies" src="https://img.shields.io/badge/runtime%20deps-0-52525B?style=flat-square" />
 </p>
 
 ---
 
-`idid` reads your AI coding sessions across machines and agents into a single local SQLite database. With **zero API keys**, you get a clean Today timeline, Day/Week/Month calendar, repository breakdown, 12-week activity heatmap, full handoff context, and a built-in local MCP server. Connect your existing local CLI agent (`claude`, `codex`, or `agy`) to unlock incremental topic classification, a dedicated Reports view (daily/weekly/monthly/custom), and four structured reflection lenses — with every conclusion linked straight back to the original transcript turns.
+`idid` reads your AI coding sessions across machines and agents into a single local SQLite database. Out of the box, you get a clean Today timeline, Day/Week/Month calendar, repository breakdown, 12-week activity heatmap, full handoff context, and a built-in local MCP server. Connect your existing local CLI agent (`claude`, `codex`, or `agy`) to unlock incremental topic classification, a dedicated Reports view (daily/weekly/monthly/custom), and four structured review perspectives — with every conclusion linked straight back to the original transcript turns.
 
 ## Preview
 
@@ -39,7 +39,7 @@ Switch between topic-grouped and repository-grouped timelines (with automatic wo
 
 ![idid Calendar week view](docs/assets/preview-calendar.png)
 
-### Insights — 12-Week Heatmap, Active Hours & 4 Reflection Lenses
+### Insights — 12-Week Heatmap, Active Hours & 4 Review Perspectives
 Review how you collaborate with AI across four perspectives (Habits & Rules, Time & Focus, Decisions & Trade-offs, and Blockers & Habits) — every insight backed by clickable source links pointing to real turns.
 
 ![idid Insights view](docs/assets/preview-insights.png)
@@ -122,7 +122,7 @@ Antigravity · OpenCode         tool_calls · topics           10 Built-in SKILL
 DSH · Pi · + Your Parser       annotations · insights        Web UI · ~/.idid/plugins/*.md
 ```
 
-Every built-in AI workflow — incremental topic classification, topic consolidation, daily/weekly/monthly reports, and all 4 reflection lenses — is simply an open Markdown `SKILL.md` powered by `idid`'s **15 local MCP tools**. You can inspect, fork, or override any built-in skill, or drop your own custom plugin into `~/.idid/plugins/` with zero code changes.
+Every built-in AI workflow — incremental topic classification, topic consolidation, daily/weekly/monthly reports, and all 4 review perspectives — is simply an open Markdown `SKILL.md` powered by `idid`'s **15 local MCP tools**. You can inspect, fork, or override any built-in skill, or drop your own custom plugin into `~/.idid/plugins/` with zero code changes.
 
 For example, save this 15-line file to `~/.idid/plugins/resume-highlights.md` to extract concrete engineering achievements from your last 30 days of sessions:
 
@@ -145,7 +145,7 @@ Use the connected `idid` MCP tools to summarize my real engineering impact:
 
 ## MCP & Skills Integration
 
-`idid` ships with a local stdio MCP server and 10 ready-to-use analysis skills (topic organization, consolidation, progress summaries, multi-period reports, and 4 reflection lenses).
+`idid` ships with a local stdio MCP server and 10 ready-to-use analysis skills (topic organization, consolidation, progress summaries, multi-period reports, and 4 review perspectives).
 
 ### Connect `idid` as an MCP Server
 
