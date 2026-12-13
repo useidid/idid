@@ -3,7 +3,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveCliEntry } from '../config.ts';
 import type { CliRunnerId, CliRunnerKind, RunnerConfig } from '../config.ts';
@@ -216,26 +216,105 @@ function extractEmbeddedAgyEffort(model: string | null | undefined): string | nu
   return (match?.[1] ?? match?.[2])?.toLowerCase() ?? null;
 }
 
-function isExecutable(filePath: string): boolean {
+function isExecutable(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
+    if (!statSync(filePath).isFile()) return false;
+    if (platform === 'win32') return true;
     accessSync(filePath, constants.X_OK);
-    return statSync(filePath).isFile();
+    return true;
   } catch {
     return false;
   }
 }
 
-export function findBinary(name: string, envPath = process.env.PATH ?? '', home = homedir()): string | null {
-  const extraDirs = [join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), '/usr/local/bin', '/usr/bin'];
-  const dirs = [...envPath.split(':').filter(Boolean), ...extraDirs];
+export function findBinary(
+  name: string,
+  envPath = process.env.PATH ?? '',
+  home = homedir(),
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const extraDirs =
+    platform === 'win32'
+      ? [
+          join(home, '.local', 'bin'),
+          join(env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'npm'),
+          join(home, '.gemini', 'antigravity', 'bin'),
+          join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs'),
+        ]
+      : [join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), '/usr/local/bin', '/usr/bin'];
+  const dirs = [...envPath.split(pathSep).filter(Boolean), ...extraDirs];
+  const hasExt = extname(name).length > 0;
+  // On Windows, prefer native executables and npm shims (.exe > .cmd > .bat) over extensionless POSIX shell scripts.
+  const candidates =
+    platform === 'win32' && !hasExt ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name] : [name];
   const seen = new Set<string>();
   for (const dir of dirs) {
-    if (seen.has(dir)) continue;
-    seen.add(dir);
-    const full = join(dir, name);
-    if (isExecutable(full)) return full;
+    const cleanDir = dir.replace(/^"|"$/g, '');
+    if (!cleanDir) continue;
+    const key = platform === 'win32' ? cleanDir.toLowerCase() : cleanDir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    for (const candidate of candidates) {
+      const full = join(cleanDir, candidate);
+      if (isExecutable(full, platform)) return full;
+    }
   }
   return null;
+}
+
+/**
+ * Unwraps npm-generated Windows `.cmd` shims straight to `node <script.js>` so `spawn` avoids
+ * `cmd.exe` (CVE-2024-27980 `EINVAL`, argument quoting bugs, and 8 KB command-line limits).
+ * Non-Node `.cmd`/`.bat` scripts fall back cleanly to `shell: true`.
+ */
+export function resolveSpawnTarget(
+  cmd: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  nodeExecPath = process.execPath,
+): { cmd: string; args: string[]; shell: boolean } {
+  if (platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(cmd)) {
+    return { cmd, args, shell: false };
+  }
+  try {
+    const content = readFileSync(cmd, 'utf8');
+    // Match both npm JS shims (`"%dp0%\...\cli.js"`) and native binary shims (`"%dp0%\...\claude.exe"`).
+    const jsMatch = /"(?:%~dp0|%dp0%)[\\/]([^"\r\n]+\.(?:[cm]?js))"/i.exec(content);
+    if (jsMatch?.[1]) {
+      const scriptPath = resolve(dirname(cmd), jsMatch[1].replace(/\\/g, '/'));
+      if (existsSync(scriptPath)) {
+        return { cmd: nodeExecPath, args: [scriptPath, ...args], shell: false };
+      }
+    }
+    const exeMatch = /"(?:%~dp0|%dp0%)[\\/]([^"\r\n]+\.exe)"/i.exec(content);
+    if (exeMatch?.[1]) {
+      const exePath = resolve(dirname(cmd), exeMatch[1].replace(/\\/g, '/'));
+      if (existsSync(exePath)) {
+        return { cmd: exePath, args, shell: false };
+      }
+    }
+  } catch {
+    // fall through to shell execution
+  }
+  return { cmd, args, shell: true };
+}
+
+function terminateChildProcess(proc: ChildProcess, force: boolean): void {
+  if (process.platform === 'win32' && force && typeof proc.pid === 'number') {
+    try {
+      spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      return;
+    } catch {
+      // fall back to proc.kill
+    }
+  }
+  try {
+    proc.kill(force ? 'SIGKILL' : 'SIGTERM');
+  } catch {
+    // already exited
+  }
 }
 
 function findAnyBinary(names: string[], envPath: string, home: string): string | null {
@@ -623,6 +702,27 @@ export function parseCliStreamEvent(cli: CliRunnerId, line: string): ParsedStrea
   return parseCodexLikeEvent('Codex', line);
 }
 
+const claudeHelpCache = new Map<string, string | null>();
+function claudeSupportsFlag(binaryPath: string, flag: string): boolean {
+  let helpText = claudeHelpCache.get(binaryPath);
+  if (helpText === undefined) {
+    try {
+      const target = resolveSpawnTarget(binaryPath, ['--help']);
+      const res = spawnSync(target.cmd, target.args, {
+        encoding: 'utf8',
+        timeout: 5000,
+        shell: target.shell,
+        windowsHide: true,
+      });
+      helpText = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    } catch {
+      helpText = null;
+    }
+    claudeHelpCache.set(binaryPath, helpText);
+  }
+  return helpText === null ? true : helpText.includes(flag);
+}
+
 function ensureAgyIdidMcp(binaryPath: string, nodeBin: string, argsForMcp: string[], home: string): void {
   const mcpConfigPath = join(home, '.gemini', 'config', 'mcp_config.json');
   if (existsSync(mcpConfigPath)) {
@@ -643,9 +743,12 @@ function ensureAgyIdidMcp(binaryPath: string, nodeBin: string, argsForMcp: strin
       // fall through to agy mcp add
     }
   }
-  const done = spawnSync(binaryPath, ['mcp', 'add', 'idid', '--', nodeBin, ...argsForMcp], {
+  const target = resolveSpawnTarget(binaryPath, ['mcp', 'add', 'idid', '--', nodeBin, ...argsForMcp]);
+  const done = spawnSync(target.cmd, target.args, {
     encoding: 'utf8',
     stdio: ['ignore', 'ignore', 'pipe'],
+    shell: target.shell,
+    windowsHide: true,
   });
   if (done.status !== 0) {
     throw new InputError(`无法为 agy 自动挂载 idid MCP：${done.stderr.trim() || `exit ${done.status}`}`);
@@ -835,9 +938,11 @@ const RUNNER_SPECS: readonly RunnerSpec[] = [
         JSON.stringify({ mcpServers: { idid: { command: process.execPath, args: argsForMcp } } }),
         { mode: 0o600 },
       );
-      const args = [
-        '-p',
-        '--no-session-persistence',
+      const args = ['-p'];
+      if (!ctx.allowSideEffects || claudeSupportsFlag(ctx.binaryPath, '--no-session-persistence')) {
+        args.push('--no-session-persistence');
+      }
+      args.push(
         '--strict-mcp-config',
         '--mcp-config',
         tmpMcpFile,
@@ -846,9 +951,11 @@ const RUNNER_SPECS: readonly RunnerSpec[] = [
         '--output-format',
         'stream-json',
         '--verbose',
-      ];
+      );
       if (ctx.model) args.push('--model', ctx.model);
-      if (ctx.effort) args.push('--effort', ctx.effort);
+      if (ctx.effort && (!ctx.allowSideEffects || claudeSupportsFlag(ctx.binaryPath, '--effort'))) {
+        args.push('--effort', ctx.effort);
+      }
       return { cmd: ctx.binaryPath, args, stdinText: ctx.prompt, cleanupFiles: [tmpMcpFile], cwd: ctx.repoDir };
     },
     parseEvent: parseClaudeEvent,
@@ -1078,10 +1185,11 @@ export class JobManager {
   private refreshAgyModelsAsync(binaryPath: string): Promise<ModelOption[]> {
     if (this.agyModelsInflight) return this.agyModelsInflight;
     const promise = new Promise<ModelOption[]>((resolvePromise) => {
+      const target = resolveSpawnTarget(binaryPath, ['models']);
       execFile(
-        binaryPath,
-        ['models'],
-        { env: process.env, timeout: 25_000, maxBuffer: 512 * 1024 },
+        target.cmd,
+        target.args,
+        { env: process.env, timeout: 25_000, maxBuffer: 512 * 1024, shell: target.shell, windowsHide: true },
         (err, stdout) => {
           this.agyModelsInflight = null;
           if (!err && stdout) {
@@ -1372,10 +1480,15 @@ export class JobManager {
         allowSideEffects: !this.isMockSpawn,
       });
 
-      const child = this.spawnFn(spawnSpec.cmd, spawnSpec.args, {
+      const resolvedSpawn = this.isMockSpawn
+        ? { cmd: spawnSpec.cmd, args: spawnSpec.args, shell: false }
+        : resolveSpawnTarget(spawnSpec.cmd, spawnSpec.args);
+      const child = this.spawnFn(resolvedSpawn.cmd, resolvedSpawn.args, {
         cwd: spawnSpec.cwd,
         env: process.env,
         stdio: ['pipe', 'pipe', 'pipe'],
+        ...(resolvedSpawn.shell ? { shell: true } : {}),
+        windowsHide: true,
       });
       this.processes.set(id, child);
 
@@ -1602,17 +1715,9 @@ export class JobManager {
     this.pushLog(job, job.phase);
     const proc = this.processes.get(id);
     if (proc) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // already exited
-      }
+      terminateChildProcess(proc, false);
       const timer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        terminateChildProcess(proc, true);
       }, 3000);
       timer.unref?.();
       this.killTimers.set(id, timer);
@@ -1632,11 +1737,7 @@ export class JobManager {
     this.pushLog(job, '用户取消了任务');
     const proc = this.processes.get(id);
     if (proc) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      terminateChildProcess(proc, process.platform === 'win32');
     }
     this.emit(job);
     return job;

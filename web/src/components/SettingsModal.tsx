@@ -330,9 +330,17 @@ export function SettingsModal({
 
   const privacyLevelOf = (proj: { cwd: string | null; repoUrl: string | null }): 'full' | 'stats_only' | 'ignore' => {
     if (!data) return 'full';
+    const normCwd = (p: string) => {
+      const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+      return /^[a-z]:/i.test(s) ? s.toLowerCase() : s;
+    };
+    const projCwd = proj.cwd ? normCwd(proj.cwd) : null;
     for (const rule of data.config.privacy) {
       if ('repoUrl' in rule && proj.repoUrl && proj.repoUrl.startsWith(rule.repoUrl)) return rule.level;
-      if ('cwd' in rule && proj.cwd && (proj.cwd === rule.cwd || proj.cwd.startsWith(`${rule.cwd}/`))) return rule.level;
+      if ('cwd' in rule && projCwd) {
+        const ruleCwd = normCwd(rule.cwd);
+        if (projCwd === ruleCwd || projCwd.startsWith(ruleCwd === '/' ? '/' : `${ruleCwd}/`)) return rule.level;
+      }
     }
     return 'full';
   };

@@ -15,12 +15,21 @@ const PARSER_VERSION = 1;
 const AGENT = 'opencode';
 
 function openReadOnlySqlite(dbPath: string): { db: DatabaseSync; cleanup: () => void } {
+  let direct: DatabaseSync | null = null;
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    direct = new DatabaseSync(dbPath, { readOnly: true });
     // Probe a lightweight read to confirm WAL / shm accessibility.
-    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
-    return { db, cleanup: () => db.close() };
+    direct.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+    const opened = direct;
+    return { db: opened, cleanup: () => opened.close() };
   } catch {
+    if (direct) {
+      try {
+        direct.close();
+      } catch {
+        // ignore close failure
+      }
+    }
     // Fallback for WAL databases on read-only directories where SQLite cannot create -shm.
     const tmpDir = mkdtempSync(join(tmpdir(), 'idid-opencode-'));
     const copyPath = join(tmpDir, 'opencode.db');

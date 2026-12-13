@@ -258,10 +258,12 @@ test('unclassifiedSessions and countDirtySessions track both unclassified and cl
 
 test('JobManager allows up to 4 non-conflicting concurrent jobs, locks topic-tree, and isolates runs', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'idid-conc-test-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'idid.db');
   const db = openDatabase(dbPath);
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   const skillsDir = join(dir, 'skills');
   for (const id of [
@@ -406,10 +408,12 @@ test('parseCliStreamEvent and JobManager capture real token usage across all 4 C
 
   // End-to-end JobManager accumulation & runs.meta persistence + silent fallback
   const dir = mkdtempSync(join(tmpdir(), 'idid-tok-test-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'idid.db');
   const db = openDatabase(dbPath);
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   const skillsDir = join(dir, 'skills');
   mkdirSync(join(skillsDir, 'insight-drucker'), { recursive: true });
@@ -579,10 +583,17 @@ test('MCP delete_topic (reassign + forceUnlink), merge_topics, and upsert_topic 
 
 test('GET /api/insights enriches basis.spans with real session titles (fallback to firstInput)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'idid-ins-title-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'idid.db');
   const db = openDatabase(dbPath);
-  t.after(() => db.close());
+  let server: ReturnType<typeof createHttpServer>['server'] | null = null;
+  t.after(async () => {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server!.close(() => r()));
+    }
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   const sTitled = seed(db, 'titled', [turn('t1', 0, 60)], { title: 'Fix Auth Timeout' });
   const sFallback = seed(db, 'fallback', [{ ...turn('t2', 120, 180), inputText: 'Debug SQLite lock contention' }]);
@@ -603,10 +614,9 @@ test('GET /api/insights enriches basis.spans with real session titles (fallback 
     engine: 'test',
   });
 
-  const { server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json') });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  t.after(() => new Promise<void>((r) => server.close(() => r())));
-  const port = (server.address() as { port: number }).port;
+  ({ server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json') }));
+  await new Promise<void>((r) => server!.listen(0, '127.0.0.1', () => r()));
+  const port = (server!.address() as { port: number }).port;
 
   const res = await fetch(`http://127.0.0.1:${port}/api/insights`);
   assert.equal(res.status, 200);
@@ -806,7 +816,10 @@ test('SSH remote host upsert/delete respects configPath and test-ssh blocks shel
 
   const { server } = createHttpServer({ db, dbPath: ':memory:', configPath, timezone: 'UTC' });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => server.close());
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+  });
   const addr = server.address() as { port: number };
   const base = `http://127.0.0.1:${addr.port}`;
 
@@ -865,7 +878,10 @@ test('bilingual demoDbs switches EN and ZH datasets instantly via X-Idid-Lang he
     demoDbs: { en: dbEn, zh: dbZh },
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => server.close());
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+  });
   const addr = server.address() as { port: number };
   const base = `http://127.0.0.1:${addr.port}`;
 
@@ -1016,7 +1032,6 @@ test('resolveRunner uses pure binary installed/not_installed detection and weekl
 
 test('hostAgentToggle persists per-agent sync config and POST /api/sources/clear-agent safely clears only idid index + mirrors', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'idid-clear-agent-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'idid.db');
   const configPath = join(dir, 'config.json');
   const mirrorsDir = join(dir, 'mirrors');
@@ -1026,7 +1041,15 @@ test('hostAgentToggle persists per-agent sync config and POST /api/sources/clear
   writeFileSync(join(mirrorsDir, 'local', 'opencode', 'cached.json'), '{}');
 
   const db = openDatabase(dbPath);
-  t.after(() => db.close());
+  const activeServers: ReturnType<typeof createHttpServer>['server'][] = [];
+  t.after(async () => {
+    for (const s of activeServers) {
+      s.closeAllConnections?.();
+      await new Promise<void>((r) => s.close(() => r()));
+    }
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   const sOpen = seed(db, 'oc-1', [turn('oc-t1', 0, 60)], { host: 'local', agent: 'opencode', title: 'OpenCode chat' });
   const sClaude = seed(db, 'cc-1', [turn('cc-t1', 120, 180)], { host: 'local', agent: 'claude-code', title: 'Claude chat' });
@@ -1047,7 +1070,7 @@ test('hostAgentToggle persists per-agent sync config and POST /api/sources/clear
 
   const { server } = createHttpServer({ db, dbPath, configPath, mirrorsDir, timezone: 'UTC' });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  t.after(() => new Promise<void>((r) => server.close(() => r())));
+  activeServers.push(server);
   const port = (server.address() as { port: number }).port;
   const base = `http://127.0.0.1:${port}`;
 
@@ -1101,7 +1124,7 @@ test('hostAgentToggle persists per-agent sync config and POST /api/sources/clear
   // 4. Demo mode read-only barrier blocks ALL write/CLI/SSH routes with 403 + friendly bilingual message, while allowing read-only routes
   const demoServer = createHttpServer({ db, dbPath: ':memory:', timezone: 'UTC', demoMode: true });
   await new Promise<void>((r) => demoServer.server.listen(0, '127.0.0.1', () => r()));
-  t.after(() => new Promise<void>((r) => demoServer.server.close(() => r())));
+  activeServers.push(demoServer.server);
   const demoPort = (demoServer.server.address() as { port: number }).port;
   const demoBase = `http://127.0.0.1:${demoPort}`;
 

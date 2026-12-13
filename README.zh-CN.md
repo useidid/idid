@@ -53,7 +53,7 @@
 
 不想安装只想先点点看？直接打开 **[在线试玩 Demo](https://useidid.github.io/idid/)**，浏览器里就能零安装体验完整界面。
 
-环境要求：**Node.js `>= 22.16`**（直接使用内置 `node:sqlite`、`node:test` 与原生 TypeScript 支持，无需编译任何原生 C++ 依赖）。目前支持 **macOS 与 Linux**（Windows 推荐先用 WSL2，原生支持适配中）。
+环境要求：**Node.js `>= 22.16`**（直接使用内置 `node:sqlite`、`node:test` 与原生 TypeScript 支持，无需编译任何原生 C++ 依赖）。原生支持 **macOS、Linux 与 Windows**（远程 SSH 多机同步支持 `rsync`，在未装 `rsync` 的 Windows 10/11 上自动降级使用系统自带 `ssh` + `tar`）。
 
 ### 1. 5 秒无损试玩 Demo
 
@@ -107,8 +107,8 @@ npm start      # 在自己的本机对话上启动
 | **Codex** | **支持** | `~/.codex/sessions`（+ `state_5.sqlite`） | 主/子/系统线程、回合边界、工具调用、仓库地址与标题 |
 | **Antigravity** | **支持** | `~/.gemini/antigravity` | 会话记录、子代理父子链、步骤、工具调用与用量 |
 | **OpenCode** | **支持** | `~/.local/share/opencode` | SQLite 与旧版 JSON 会话、回合、工具与 Token |
-| **DeepSeek Harness (DSH)** | **支持** | `~/.dsh` / `~/.local/share/dsh` | JSONL 与 SQLite 会话、用户与工具回合、用量 |
-| **Pi (`pi-coding-agent`)** | **实验性（Beta）** | `~/.pi/agent/sessions` | 树状 JSONL 会话 *（按规范实现，欢迎提供真实会话反馈）* |
+| **DeepSeek Harness (DSH)** | **支持** | `~/.dsh` / `~/.local/share/dsh` | JSONL（含 v4 `.zstd`）会话、用户与工具回合、用量 |
+| **Pi (`pi-coding-agent`)** | **实验性（Beta）** | `~/.pi/agent/sessions` | 树状 JSONL 会话 *（已实测 Pi 0.73.1，欢迎复杂会话反馈）* |
 
 想接入 **Cursor**、**Windsurf**、**Cline** 或其他工具？参照 [CONTRIBUTING.md 中的 6 步接入指南](CONTRIBUTING.md#how-to-add-a-new-agent-parser) 即可扩展。
 

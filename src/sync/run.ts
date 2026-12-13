@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { resolveDefaultAgentRoot } from '../config.ts';
 import type { Host, PrivacyRule } from '../config.ts';
 import { enforcePrivacy } from '../privacy.ts';
 import type { Agent } from '../types.ts';
@@ -30,10 +31,7 @@ const SOURCES: Record<Agent, { home: string; data: string; collect: Collect }> =
 };
 
 function defaultLocalRoot(agent: Agent): string {
-  if (agent === 'pi' && process.env.PI_CODING_AGENT_SESSION_DIR) {
-    return resolve(process.env.PI_CODING_AGENT_SESSION_DIR);
-  }
-  return resolve(homedir(), SOURCES[agent].home);
+  return resolveDefaultAgentRoot(agent).path;
 }
 
 function hasSourceData(agent: Agent, root: string): boolean {

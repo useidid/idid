@@ -8,7 +8,7 @@ const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const testDir = join(rootDir, 'test');
 
 const testFiles = readdirSync(testDir)
-  .filter((name) => name.endsWith('.test.ts'))
+  .filter((name) => !name.startsWith('.') && name.endsWith('.test.ts'))
   .sort()
   .map((name) => join(testDir, name));
 

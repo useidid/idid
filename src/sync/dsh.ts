@@ -9,9 +9,9 @@ import { parseDshSession } from '../sources/dsh.ts';
 import { cursorStore, emptyReport, fileState, linesOf, repoUrlOf } from './files.ts';
 import type { FileState, SyncReport } from './files.ts';
 
-const PARSER_VERSION = 2;
+const PARSER_VERSION = 3;
 const AGENT = 'dsh';
-const SESSION_FILE = /^session\.jsonl(\.zstd|\.zst)?$/;
+const SESSION_FILE = /^session(?:\.v\d+)?\.jsonl(\.zstd|\.zst)?$/;
 
 function* sessionFilesUnder(dir: string): Generator<FileState> {
   if (!existsSync(dir)) return;

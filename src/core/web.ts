@@ -1,8 +1,7 @@
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { AGENTS, isEphemeralNpxPath, isNodeModulesPath, readSshAliases, resolveCliEntry } from '../config.ts';
+import { AGENTS, isEphemeralNpxPath, isNodeModulesPath, readSshAliases, resolveCliEntry, resolveDefaultAgentRoot } from '../config.ts';
 import type { Config } from '../config.ts';
 import { InputError } from '../errors.ts';
 import { canonicalRepo } from '../repo.ts';
@@ -1777,15 +1776,6 @@ export function getInsightById(db: DatabaseSync, id: string): Insight | null {
 // 6. Sources & Privacy Status (GET /api/sources)
 // ---------------------------------------------------------------------------
 
-const LOCAL_DEFAULT_DIRS: Record<Agent, { home: string; data: string }> = {
-  'claude-code': { home: '.claude', data: 'projects' },
-  codex: { home: '.codex', data: 'sessions' },
-  antigravity: { home: '.gemini/antigravity', data: 'brain' },
-  opencode: { home: '.local/share/opencode', data: 'opencode.db' },
-  dsh: { home: '.dsh', data: 'sessions' },
-  pi: { home: '.pi/agent', data: 'sessions' },
-};
-
 export interface SourcesStatusResponse {
   configPath: string;
   config: Config;
@@ -1817,13 +1807,8 @@ export function sourcesStatus(
   opts: { configPath: string; config: Config; dbPath: string; repoDir: string; sshConfigPath?: string },
 ): SourcesStatusResponse {
   const localAgents = AGENTS.map((agent) => {
-    const info = LOCAL_DEFAULT_DIRS[agent];
-    if (agent === 'pi' && process.env.PI_CODING_AGENT_SESSION_DIR) {
-      const dir = resolve(process.env.PI_CODING_AGENT_SESSION_DIR);
-      return { agent, path: dir, detected: existsSync(dir) };
-    }
-    const dir = resolve(homedir(), info.home);
-    return { agent, path: dir, detected: existsSync(join(dir, info.data)) };
+    const info = resolveDefaultAgentRoot(agent);
+    return { agent, path: info.path, detected: info.detected };
   });
 
   const cursorRows = all<{ host: string; agent: Agent; lastSyncedAt: Ms }>(

@@ -53,7 +53,7 @@ Export clean focus cards for any day, week, or month directly from your local st
 
 Want to look around first with zero install? Open the **[Live Online Demo](https://useidid.github.io/idid/)** directly in your browser.
 
-Requires **Node.js `>= 22.16`** (uses built-in `node:sqlite`, `node:test`, and native TypeScript support — zero native build toolchains). Supports **macOS and Linux** (Windows works via WSL2; native Windows support in progress).
+Requires **Node.js `>= 22.16`** (uses built-in `node:sqlite`, `node:test`, and native TypeScript support — zero native build toolchains). Supports **macOS, Linux, and Windows** (remote SSH sync works with `rsync` or Windows built-in `ssh` + `tar`).
 
 ### 1. Try the 5-second Demo (untouched local data)
 
@@ -107,8 +107,8 @@ By default, `idid` stores `idid.db`, `config.json`, and remote SSH mirrors in `~
 | **Codex** | **Supported** | `~/.codex/sessions` (+ `state_5.sqlite`) | Main/subagent/system threads, turn boundaries, tool calls, repo URL, titles |
 | **Antigravity** | **Supported** | `~/.gemini/antigravity` | Conversations, subagent parent links, steps, tool calls, usage |
 | **OpenCode** | **Supported** | `~/.local/share/opencode` | SQLite & legacy JSON sessions, message turns, tool parts, tokens |
-| **DeepSeek Harness (DSH)** | **Supported** | `~/.dsh` / `~/.local/share/dsh` | JSONL & SQLite sessions, human vs. tool turns, usage |
-| **Pi (`pi-coding-agent`)** | **Beta** | `~/.pi/agent/sessions` | Tree-structured JSONL sessions *(spec-implemented; real-session feedback welcome)* |
+| **DeepSeek Harness (DSH)** | **Supported** | `~/.dsh` / `~/.local/share/dsh` | JSONL (v1–v4 `.zstd`) sessions, human vs. tool turns, usage |
+| **Pi (`pi-coding-agent`)** | **Beta** | `~/.pi/agent/sessions` | Tree-structured JSONL sessions *(tested on Pi 0.73.1; complex session feedback welcome)* |
 
 Want to add **Cursor**, **Windsurf**, **Cline**, or another agent? See the [6-step Agent Parser Guide in CONTRIBUTING.md](CONTRIBUTING.md#how-to-add-a-new-agent-parser).
 

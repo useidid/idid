@@ -186,3 +186,58 @@ test('DSH sync parses .jsonl.zstd and .jsonl, filters noise & non-user messages,
   const r2 = await syncDsh(db, { host: 'mac', root, privacy: [] });
   assert.deepEqual(r2, { scanned: 2, unchanged: 2, parsed: 0, ignored: 0, ownTurns: 0, failures: [] });
 });
+
+test('DSH v4 sync parses session.v4.jsonl.zstd and preserves assistant/message with embedded stream text-chunks', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-dsh-v4-'));
+  const db = openDatabase(':memory:');
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const root = join(dir, '.dsh');
+  const v4Dir = join(root, 'sessions', '--C-work-demo--', 'session-v4-demo');
+  mkdirSync(v4Dir, { recursive: true });
+  const t0 = Date.parse('2026-12-13T18:00:00Z');
+  const v4Records: Record<string, unknown>[] = [
+    { type: 'session', version: 4, id: 'session-v4-demo', createdAt: t0, cwd: 'C:\\work\\demo', delegationDepth: 0 },
+    { type: 'turn/start', seq: 1, time: t0 + 10, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: t0 + 20, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Verify DSH v4 format' }] } },
+    {
+      type: 'assistant/message',
+      seq: 3,
+      time: t0 + 500,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'DSH v4 reply parsed cleanly.' }],
+          source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-flash' },
+        },
+        usage: { inputTokens: 120, outputTokens: 24, totalTokens: 144 },
+        stream: [
+          { type: 'text-chunks', time0: t0 + 400, index: 0, dt: [], texts: ['DSH v4 reply parsed cleanly.'] },
+        ],
+      },
+    },
+    { type: 'turn/end', seq: 4, time: t0 + 510, data: { turn: 1, reason: { kind: 'completed' } } },
+  ];
+  writeFileSync(join(v4Dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(toJsonl(v4Records), 'utf8')));
+
+  const r = await syncDsh(db, { host: 'win', root, privacy: [] });
+  assert.deepEqual(r, { scanned: 1, unchanged: 0, parsed: 1, ignored: 0, ownTurns: 1, failures: [] });
+  assert.deepEqual(
+    rows(db, "SELECT input_text, conclusion_text, model, input_tokens, output_tokens, status FROM turns WHERE session_id = 'dsh:session-v4-demo'"),
+    [
+      {
+        input_text: 'Verify DSH v4 format',
+        conclusion_text: 'DSH v4 reply parsed cleanly.',
+        model: 'deepseek-flash',
+        input_tokens: 120,
+        output_tokens: 24,
+        status: 'completed',
+      },
+    ],
+  );
+});

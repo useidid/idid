@@ -117,7 +117,10 @@ test('idid sync reads its hosts and rules from the config, or takes directories 
 
   const unknown = idid('--db', one, '--host', 'elsewhere');
   assert.equal(unknown.status, 2);
-  assert.equal(unknown.stderr, 'no host named "elsewhere" in the config, which has vm, nas\n');
+  assert.ok(
+    unknown.stderr.trimEnd().endsWith('no host named "elsewhere" in the config, which has vm, nas'),
+    `unexpected stderr: ${unknown.stderr}`,
+  );
 
   // A directory given by hand: this machine, under the label given. The rules still apply.
   const direct = join(dir, 'direct.db');

@@ -1,11 +1,24 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { normalizePrivacyCwd } from './config.ts';
 import type { PrivacyLevel, PrivacyRule } from './config.ts';
 import { all, transaction } from './schema.ts';
 
+function canonicalCompareCwd(raw: string): string {
+  const norm = normalizePrivacyCwd(raw);
+  // Windows drive paths (`C:/...`) and UNC paths (`\\server\share`) are case-insensitive.
+  return /^[A-Za-z]:\//.test(norm) || norm.startsWith('\\\\') ? norm.toLowerCase() : norm;
+}
+
 function applies(rule: PrivacyRule, at: { cwd: string | null; repoUrl: string | null }): boolean {
   if ('repoUrl' in rule) return at.repoUrl !== null && at.repoUrl.startsWith(rule.repoUrl);
+  if (at.cwd === null) return false;
   // The directory itself or anything below it, not a sibling whose name merely starts the same.
-  return at.cwd !== null && (at.cwd === rule.cwd || at.cwd.startsWith(rule.cwd === '/' ? '/' : `${rule.cwd}/`));
+  const target = canonicalCompareCwd(at.cwd);
+  const base = canonicalCompareCwd(rule.cwd);
+  if (target === base) return true;
+  const sep = base.startsWith('\\\\') ? '\\' : '/';
+  const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+  return target.startsWith(prefix);
 }
 
 /** How a session run there is to be kept. Where several rules apply, the strictest does. */

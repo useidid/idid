@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import {
@@ -190,7 +190,8 @@ function serveStaticFile(staticDir: string, pathname: string, res: ServerRespons
   const cleanPath = pathname === '/' ? '/index.html' : pathname;
   const root = resolve(staticDir);
   let target = resolve(root, `.${cleanPath}`);
-  if (!target.startsWith(`${root}/`) && target !== root) return false;
+  const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  if (!target.startsWith(rootPrefix) && target !== root) return false;
   if (!existsSync(target) || statSync(target).isDirectory()) {
     // SPA fallback for client routes (only 404 genuine missing static asset files)
     if (cleanPath.startsWith('/assets/') || STATIC_ASSET_EXT.test(cleanPath)) return false;
@@ -1344,7 +1345,7 @@ export function createHttpServer(opts: HttpServerOptions): {
           execFile(
             'ssh',
             ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', target, probeCmd],
-            { timeout: 8000, encoding: 'utf8' },
+            { timeout: 8000, encoding: 'utf8', windowsHide: true },
             (err, stdout, stderr) => {
               const latencyMs = Date.now() - startedAt;
               if (!err) {

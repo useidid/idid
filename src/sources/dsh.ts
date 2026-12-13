@@ -244,12 +244,14 @@ export async function parseDshSession(
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    // Fast-path skip streaming chunk lines without even running JSON.parse when possible.
+    // Fast-path skip top-level streaming chunk lines without running JSON.parse.
+    // Use startsWith() (never includes()): DSH v4 embeds `"stream":[{"type":"text-chunks",...}]`
+    // inside top-level `assistant/message` lines!
     if (
-      trimmed.includes('"type":"assistant/chunk"') ||
-      trimmed.includes('"type":"reasoning-chunks"') ||
-      trimmed.includes('"type":"text-chunks"') ||
-      trimmed.includes('"type":"tool-call-chunks"')
+      trimmed.startsWith('{"type":"assistant/chunk"') ||
+      trimmed.startsWith('{"type":"reasoning-chunks"') ||
+      trimmed.startsWith('{"type":"text-chunks"') ||
+      trimmed.startsWith('{"type":"tool-call-chunks"')
     ) {
       continue;
     }

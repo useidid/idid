@@ -53,6 +53,27 @@ interface Listed {
 }
 
 /**
+ * Decodes both native `file:///C:/...` Windows URIs and POSIX `file:///home/...` URIs
+ * (e.g. mirrored from a remote Linux/macOS host onto a Windows machine).
+ */
+export function fileUriToPath(uri: string): string | null {
+  if (!uri.startsWith('file:')) return null;
+  try {
+    return fileURLToPath(uri);
+  } catch {
+    try {
+      const parsed = new URL(uri);
+      if (parsed.protocol === 'file:' && parsed.pathname.startsWith('/')) {
+        return decodeURIComponent(parsed.pathname);
+      }
+    } catch {
+      // malformed URI
+    }
+    return null;
+  }
+}
+
+/**
  * Titles and workspaces are only in the app's own index, which lists recent
  * conversations. Returns what it says of each, by conversation id.
  */
@@ -60,21 +81,24 @@ function conversationIndex(path: string): Map<string, Listed> {
   const listed = new Map<string, Listed>();
   if (!existsSync(path)) return listed;
   const index = new DatabaseSync(path, { readOnly: true });
-  const repoUrls = new Map<string, string | null>();
-  const rows = index.prepare('SELECT conversation_id, title, workspace_uris FROM conversation_summaries');
-  for (const row of rows.iterate()) {
-    // A JSON list of URIs, or nothing at all for a conversation opened outside a workspace.
-    const uris: unknown = row.workspace_uris ? JSON.parse(row.workspace_uris as string) : null;
-    const workspace = Array.isArray(uris) ? uris[0] : null;
-    const cwd = typeof workspace === 'string' && workspace.startsWith('file:') ? fileURLToPath(workspace) : null;
-    if (cwd !== null && !repoUrls.has(cwd)) repoUrls.set(cwd, repoUrlOf(cwd));
-    listed.set(row.conversation_id as string, {
-      title: (row.title as string | null) || null,
-      cwd,
-      repoUrl: cwd === null ? null : repoUrls.get(cwd)!,
-    });
+  try {
+    const repoUrls = new Map<string, string | null>();
+    const rows = index.prepare('SELECT conversation_id, title, workspace_uris FROM conversation_summaries');
+    for (const row of rows.iterate()) {
+      // A JSON list of URIs, or nothing at all for a conversation opened outside a workspace.
+      const uris: unknown = row.workspace_uris ? JSON.parse(row.workspace_uris as string) : null;
+      const workspace = Array.isArray(uris) ? uris[0] : null;
+      const cwd = typeof workspace === 'string' ? fileUriToPath(workspace) : null;
+      if (cwd !== null && !repoUrls.has(cwd)) repoUrls.set(cwd, repoUrlOf(cwd));
+      listed.set(row.conversation_id as string, {
+        title: (row.title as string | null) || null,
+        cwd,
+        repoUrl: cwd === null ? null : repoUrls.get(cwd)!,
+      });
+    }
+  } finally {
+    index.close();
   }
-  index.close();
   return listed;
 }
 

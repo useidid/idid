@@ -150,6 +150,7 @@ export function repoUrlOf(cwd: string): string | null {
     const url = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
     }).trim();
     const cleaned = withoutCredentials(url);
     if (cleaned) return cleaned;
@@ -160,6 +161,7 @@ export function repoUrlOf(cwd: string): string | null {
     const commonDir = execFileSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
     }).trim();
     if (!commonDir) return null;
     const absCommon = resolve(cwd, commonDir);

@@ -35,7 +35,7 @@ const USAGE = `usage:
                                                         print counts and time for the last n days
   idid mcp           [--db <file>]                      serve the database to an agent over stdio
   idid install-skill                                    link or copy built-in skills into ~/.agents/skills, ~/.claude/skills & ~/.codex/skills
-  idid schedule sync <on|off> [--minutes <n>]           install/remove native OS sync schedule (launchd / cron)
+  idid schedule sync <on|off> [--minutes <n>]           install/remove native OS sync schedule (launchd / cron / Windows Task Scheduler)
 
 options:
   -h, --help                                            print this help message
@@ -197,6 +197,30 @@ ${args.map((a) => `    <string>${a}</string>`).join('\n')}
     spawnSync('launchctl', ['bootout', `gui/${uid}`, plistPath], { stdio: 'ignore' });
     spawnSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'inherit' });
     console.log(`enabled macOS LaunchAgent sync every ${intervalMinutes}m: ${plistPath}`);
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    const taskName = 'idid-sync';
+    if (action === 'off') {
+      spawnSync('schtasks', ['/Delete', '/TN', taskName, '/F'], { stdio: 'ignore', windowsHide: true });
+      console.log(`removed Windows Task Scheduler sync: ${taskName}`);
+      return;
+    }
+    const strip = stripFlag ? '--experimental-strip-types --disable-warning=ExperimentalWarning ' : '';
+    const taskCmd = `"${nodeBin}" ${strip}"${cliPath}" sync --db "${dbPath}"`;
+    const created = spawnSync(
+      'schtasks',
+      ['/Create', '/F', '/SC', 'MINUTE', '/MO', String(intervalMinutes), '/TN', taskName, '/TR', taskCmd],
+      { encoding: 'utf8', windowsHide: true },
+    );
+    if (created.error) {
+      throw new InputError(`failed to invoke schtasks: ${created.error.message}`);
+    }
+    if (created.status !== 0) {
+      throw new InputError(`failed to update Windows Task Scheduler: ${(created.stderr || created.stdout).trim()}`);
+    }
+    console.log(`enabled Windows Task Scheduler sync every ${intervalMinutes}m: ${taskName}`);
     return;
   }
 

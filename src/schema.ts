@@ -238,25 +238,34 @@ CREATE TABLE IF NOT EXISTS stalled_dismissals (
 
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
-  // The wait is for a collection run and an MCP server writing at the same moment.
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  const { user_version: version } = db.prepare('PRAGMA user_version').get() as {
-    user_version: number;
-  };
-  if (version === 0) {
-    db.exec(`BEGIN; ${SCHEMA_SQL} ${PERF_INDEXES_SQL} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`);
-  } else if (version !== SCHEMA_VERSION) {
-    throw new Error(`${path} has schema version ${version}, this build expects ${SCHEMA_VERSION}`);
-  } else {
-    try {
-      db.exec(PERF_INDEXES_SQL);
-      const runCols = all<{ name: string }>(db, 'PRAGMA table_info(runs)');
-      if (!runCols.some((c) => c.name === 'meta')) {
-        db.exec('ALTER TABLE runs ADD COLUMN meta TEXT');
+  try {
+    // The wait is for a collection run and an MCP server writing at the same moment.
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    const { user_version: version } = db.prepare('PRAGMA user_version').get() as {
+      user_version: number;
+    };
+    if (version === 0) {
+      db.exec(`BEGIN; ${SCHEMA_SQL} ${PERF_INDEXES_SQL} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`);
+    } else if (version !== SCHEMA_VERSION) {
+      throw new Error(`${path} has schema version ${version}, this build expects ${SCHEMA_VERSION}`);
+    } else {
+      try {
+        db.exec(PERF_INDEXES_SQL);
+        const runCols = all<{ name: string }>(db, 'PRAGMA table_info(runs)');
+        if (!runCols.some((c) => c.name === 'meta')) {
+          db.exec('ALTER TABLE runs ADD COLUMN meta TEXT');
+        }
+      } catch {
+        // ignore if opened on a read-only database
       }
-    } catch {
-      // ignore if opened on a read-only database
     }
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure on error path
+    }
+    throw err;
   }
-  return db;
 }

@@ -32,8 +32,11 @@ export function openBrowserUrl(url: string): void {
         : process.platform === 'win32'
           ? 'cmd'
           : 'xdg-open';
-    const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    const args =
+      process.platform === 'win32'
+        ? ['/d', '/c', 'start', '', url.replace(/&/g, '^&')]
+        : [url];
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
     child.on('error', () => {
       // ignore launch errors (e.g., headless Linux without xdg-open)
     });

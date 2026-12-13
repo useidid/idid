@@ -34,6 +34,18 @@ import { createHttpServer } from '../src/server.ts';
 import { cleanAntigravityUserInput } from '../src/sources/antigravity.ts';
 import { seed, turn } from './helpers.ts';
 
+// WHATWG Fetch blocks a small set of ports (e.g. 6000, 6665-6669, 10080) that Windows ephemeral allocation can occasionally pick.
+const FETCH_BAD_PORTS = new Set([5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+async function listenOnSafePort(server: ReturnType<typeof createHttpServer>['server']): Promise<number> {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    if (!FETCH_BAD_PORTS.has(port)) return port;
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+  throw new Error('Could not bind to a fetch-safe ephemeral port');
+}
+
 function seedSession(db: ReturnType<typeof openDatabase>, nativeId: string, startedAt: number, repoUrl: string): string {
   return seed(
     db,
@@ -177,8 +189,7 @@ test('CLI Runner executes plugin, reports exact DB summary via SSE, and cleanly 
     },
   });
 
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -340,8 +351,7 @@ test('CLI Runner marks job failed when stream reports turn.failed even with exit
       ],
     },
   });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
   try {
     const { job } = await (
@@ -627,8 +637,7 @@ test('runner model discovery, effort passthrough, agy embedded-effort guard, and
       detectFn: () => detected,
     },
   });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -734,8 +743,7 @@ test('heatmap, overview agentBreakdown/activeHosts, recent runs, self-mirror ins
   });
 
   const { server } = createHttpServer({ db, dbPath, configPath });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -907,8 +915,7 @@ test('unclassified API unifies stale definition (excludes reviewed skips) and ex
   });
 
   const { server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json') });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -1068,8 +1075,7 @@ test('continuous multi-batch runner loops to completion, guards against spin, an
     skillsDir,
     runnerOptions: { spawnFn: mockSpawn, detectFn: () => detectedStub },
   });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -1187,8 +1193,7 @@ test('GET /api/sessions/:id includes agent/host/kind metadata and SPA fallback s
   const db = openDatabase(dbPath);
   const sid = seedSession(db, 'meta-1', Date.now() - 10_000, 'https://github.com/demo/app');
   const { server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json'), staticDir });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -1315,8 +1320,7 @@ test('mergeTopics, deleteTopic, <=3 depth guard, topic-progress archive + undo, 
 
   // 3. HTTP routes: PATCH stalled, PUT progress, GET topicDetail, GET today-pulse, POST merge, DELETE topic, weeklyConsolidate
   const { server } = createHttpServer({ db, dbPath, configPath });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const port = (server.address() as { port: number }).port;
+  const port = await listenOnSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {

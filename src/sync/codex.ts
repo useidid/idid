@@ -86,31 +86,34 @@ const stateDatabase = (root: string): string | null => {
  */
 function applyThreadIndex(db: DatabaseSync, path: string, privacy: PrivacyRule[]): void {
   const state = new DatabaseSync(path, { readOnly: true });
-  const stored = db.prepare('SELECT cwd, repo_url FROM sessions WHERE id = ?');
-  const update = db.prepare(
-    `UPDATE sessions SET
-       title = ?,
-       extra = CASE WHEN ? THEN json_set(COALESCE(extra, '{}'), '$.archived', json('true'))
-                    ELSE json_remove(extra, '$.archived') END
-     WHERE id = ?`,
-  );
-  transaction(db, () => {
-    for (const thread of state.prepare('SELECT * FROM threads').iterate()) {
-      const id = `${AGENT}:${thread.id}`;
-      const session = stored.get(id);
-      if (!session) continue;
-      const kept = privacyLevel(privacy, {
-        cwd: session.cwd as string | null,
-        repoUrl: session.repo_url as string | null,
-      });
-      update.run(
-        typeof thread.name === 'string' && thread.name && kept === null ? redact(thread.name) : null,
-        thread.archived ? 1 : 0,
-        id,
-      );
-    }
-  });
-  state.close();
+  try {
+    const stored = db.prepare('SELECT cwd, repo_url FROM sessions WHERE id = ?');
+    const update = db.prepare(
+      `UPDATE sessions SET
+         title = ?,
+         extra = CASE WHEN ? THEN json_set(COALESCE(extra, '{}'), '$.archived', json('true'))
+                      ELSE json_remove(extra, '$.archived') END
+       WHERE id = ?`,
+    );
+    transaction(db, () => {
+      for (const thread of state.prepare('SELECT * FROM threads').iterate()) {
+        const id = `${AGENT}:${thread.id}`;
+        const session = stored.get(id);
+        if (!session) continue;
+        const kept = privacyLevel(privacy, {
+          cwd: session.cwd as string | null,
+          repoUrl: session.repo_url as string | null,
+        });
+        update.run(
+          typeof thread.name === 'string' && thread.name && kept === null ? redact(thread.name) : null,
+          thread.archived ? 1 : 0,
+          id,
+        );
+      }
+    });
+  } finally {
+    state.close();
+  }
 }
 
 /**

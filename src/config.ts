@@ -38,6 +38,67 @@ export function isEphemeralNpxPath(p: string): boolean {
   return /[\\/]_npx[\\/]/.test(p);
 }
 
+/** True when `p` is an absolute POSIX (`/foo`), Windows drive (`C:\foo` or `C:/foo`), or UNC (`\\server\share`) path. */
+export function isAbsoluteAnyPath(p: string): boolean {
+  return /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(p);
+}
+
+/** Normalizes a privacy rule `cwd` path across POSIX and Windows (preserving root `/` or drive root `C:/`). */
+export function normalizePrivacyCwd(p: string): string {
+  if (p.startsWith('\\\\')) {
+    return p.replace(/[\\/]+$/, '');
+  }
+  const unified = p.replace(/\\/g, '/');
+  if (unified === '/') return '/';
+  if (/^[A-Za-z]:\/+$/.test(unified)) return `${unified[0]}:/`;
+  return unified.replace(/\/+$/, '');
+}
+
+const DEFAULT_AGENT_DATA_SUBPATH: Record<Agent, { remoteHome: string; data: string }> = {
+  'claude-code': { remoteHome: '.claude', data: 'projects' },
+  codex: { remoteHome: '.codex', data: 'sessions' },
+  antigravity: { remoteHome: '.gemini/antigravity', data: 'brain' },
+  opencode: { remoteHome: '.local/share/opencode', data: 'opencode.db' },
+  dsh: { remoteHome: '.dsh', data: 'sessions' },
+  pi: { remoteHome: '.pi/agent', data: 'sessions' },
+};
+
+/**
+ * Resolves the default local data root for an agent, checking OS-specific fallback locations
+ * (such as `%LOCALAPPDATA%` / `%APPDATA%` on Windows for OpenCode and DSH) so both local sync
+ * and `sourcesStatus` stay strictly consistent.
+ */
+export function resolveDefaultAgentRoot(
+  agent: Agent,
+  home = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): { path: string; data: string; detected: boolean } {
+  const info = DEFAULT_AGENT_DATA_SUBPATH[agent];
+  if (agent === 'pi' && env.PI_CODING_AGENT_SESSION_DIR?.trim()) {
+    const dir = resolve(env.PI_CODING_AGENT_SESSION_DIR.trim());
+    return { path: dir, data: info.data, detected: existsSync(join(dir, info.data)) || existsSync(dir) };
+  }
+  const candidates: string[] = [resolve(home, info.remoteHome)];
+  if (agent === 'opencode') {
+    if (env.XDG_DATA_HOME?.trim()) candidates.push(resolve(env.XDG_DATA_HOME.trim(), 'opencode'));
+    if (env.LOCALAPPDATA?.trim()) candidates.push(resolve(env.LOCALAPPDATA.trim(), 'opencode'));
+    if (env.APPDATA?.trim()) candidates.push(resolve(env.APPDATA.trim(), 'opencode'));
+  } else if (agent === 'dsh') {
+    candidates.push(resolve(home, '.local', 'share', 'dsh'));
+    if (env.XDG_DATA_HOME?.trim()) candidates.push(resolve(env.XDG_DATA_HOME.trim(), 'dsh'));
+    if (env.LOCALAPPDATA?.trim()) candidates.push(resolve(env.LOCALAPPDATA.trim(), 'dsh'));
+  }
+  const seen = new Set<string>();
+  for (const dir of candidates) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    if (existsSync(join(dir, info.data))) {
+      return { path: dir, data: info.data, detected: true };
+    }
+  }
+  return { path: candidates[0]!, data: info.data, detected: false };
+}
+
 /** True when executing out of an installed `node_modules` directory (global or local npm install). */
 export function isNodeModulesPath(p: string): boolean {
   return /[\\/]node_modules[\\/]/.test(p);
@@ -190,8 +251,11 @@ function privacyRule(value: unknown, at: string): PrivacyRule {
     throw new InputError(`${at}: give either cwd or repoUrl`);
   }
   if (given.repoUrl !== undefined) return { level, repoUrl: text(given.repoUrl, `${at}.repoUrl`) };
-  const cwd = text(given.cwd, `${at}.cwd`, /^\//);
-  return { level, cwd: cwd.length > 1 ? cwd.replace(/\/+$/, '') : cwd };
+  const rawCwd = text(given.cwd, `${at}.cwd`);
+  if (!isAbsoluteAnyPath(rawCwd)) {
+    throw new InputError(`${at}.cwd: "${rawCwd}" is not allowed here`);
+  }
+  return { level, cwd: normalizePrivacyCwd(rawCwd) };
 }
 
 function runnerConfig(value: unknown, at: string): RunnerConfig {
