@@ -1,0 +1,19 @@
+<svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .tile { fill: #FFFFFF; stroke: rgba(24, 24, 27, 0.14); }
+    .c1 { fill: #18181B; }
+    .c2-fill { fill: #2563EB; }
+    .c2-stroke { stroke: #2563EB; }
+    @media (prefers-color-scheme: dark) {
+      .tile { fill: #1C1C21; stroke: rgba(255, 255, 255, 0.16); }
+      .c1 { fill: #F4F4F6; }
+      .c2-fill { fill: #60A5FA; }
+      .c2-stroke { stroke: #60A5FA; }
+    }
+  </style>
+  <rect class="tile" x="0.5" y="0.5" width="31" height="31" rx="7.8" stroke-width="0.8"/>
+  <circle class="c1" cx="9.8" cy="9.4" r="2.1"/>
+  <rect class="c1" x="7.9" y="14.1" width="3.8" height="10.0" rx="1.9"/>
+  <circle class="c2-fill" cx="19.8" cy="9.4" r="2.1"/>
+  <circle class="c2-stroke" cx="19.8" cy="19.1" r="3.8" stroke-width="2.4"/>
+</svg>

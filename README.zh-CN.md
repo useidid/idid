@@ -1,0 +1,226 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icon-dark.png" />
+    <img alt="idid" src="docs/assets/icon-light.png" width="84" />
+  </picture>
+</p>
+
+<h1 align="center">idid</h1>
+
+<p align="center">
+  <strong>I did. AI did.</strong><br />
+  本地记录你与所有 AI 助手的对话，随时回顾、总结与复盘。
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181B?style=flat-square" /></a>
+  <img alt="Node >= 22.16" src="https://img.shields.io/badge/node-%3E%3D22.16-2563EB?style=flat-square" />
+  <img alt="100% 本地" src="https://img.shields.io/badge/100%25-local-169A64?style=flat-square" />
+  <img alt="零运行时依赖" src="https://img.shields.io/badge/runtime%20deps-0-52525B?style=flat-square" />
+</p>
+
+---
+
+`idid` 把你分散在多台机器、多个 AI 编程助手里的历史会话，100% 在本地汇总进一个 SQLite 数据库。**不需要任何 API Key**，装好就能看今天做了什么、日/周/月日历、按仓库分布、12 周热力图、完整交接上下文，还能直接当本地 MCP Server 给你的 AI 用。接入本机已有的 CLI 助手（`claude`、`codex`、`agy`）后，还能一键「归类新对话」、「整理全部事情」，在独立的「报告」空间生成并回看日报/周报/月报或自定义区间报告，以及 4 个视角的深度复盘——每条结论都带可点击的原文链接，直接跳回当时原话。
+
+## 界面预览
+
+### 今天 — 今日动态、专注分布与待整理队列
+一眼看清今天推进了哪些对话、24 小时节奏、哪些事情停了下来需要接手，以及新采集到待归类的对话。
+
+![idid 今天视图](docs/assets/zh/preview-today.png)
+
+### 日历 — 日 / 周 / 月视图
+支持按事情或按仓库自由切换（自动合并 git worktree 与跨机器同名仓库）；配合左侧独立的「报告」入口，随时生成和回看今天/昨天/本周/上周/本月/上月或自定义区间的周期报告，支持在线编辑与纯文本复制。
+
+![idid 日历周视图](docs/assets/zh/preview-calendar.png)
+
+### 洞察 — 12 周热力图、全天活跃时段与 4 套复盘视角
+从习惯与规则、时间与投入、决策与取舍、卡点与作息 4 个视角回顾你与 AI 的协作方式，每条洞察都能点回原始对话逐句核对。
+
+![idid 洞察视图](docs/assets/zh/preview-insights.png)
+
+### 专注画像卡 — 浅色与深色导出
+基于真实统计一键生成日/周/月专注画像卡，自带浅色与深色两套排版，可直接导出 PNG 分享或留档。
+
+![idid 浅色与深色专注画像卡](docs/assets/zh/preview-share-cards.png)
+
+## 60 秒上手
+
+环境要求：**Node.js `>= 22.16`**（直接使用内置 `node:sqlite`、`node:test` 与原生 TypeScript 支持，无需编译任何原生 C++ 依赖）。目前支持 **macOS 与 Linux**（Windows 推荐先用 WSL2，原生支持适配中）。
+
+### 1. 5 秒无损试玩 Demo
+
+使用 100% 合成演示数据体验全部界面，内置中英文秒切换，完全不碰你本机的 `~/.idid/idid.db`：
+
+```bash
+npx useidid demo
+```
+
+### 2. 零配置运行自己的本机数据
+
+不需要写任何配置文件，直接用 `npx` 启动或全局安装 `idid` 命令。几秒后在本地打开 `http://127.0.0.1:3777`（传 `--no-open` 可关闭自动开浏览器，SSH/CI 环境下自动跳过），并在后台实时扫描你本机已有 Agent 的会话记录：
+
+```bash
+# 免安装直接启动
+npx useidid
+
+# 或全局安装后使用 idid 命令
+npm install -g useidid
+idid
+```
+
+### 3. 从源码运行
+
+```bash
+git clone https://github.com/useidid/idid.git
+cd idid
+npm install
+npm run demo   # 合成数据 Demo 预览
+npm start      # 在自己的本机对话上启动
+```
+
+### 自定义数据目录与数据库位置
+
+默认情况下，`idid` 会将数据库 `idid.db`、配置 `config.json` 与远程镜像存放在 `~/.idid`：
+
+- **整体迁移数据目录**（包含 `idid.db`、`config.json`、`mirrors/`）：设置 `IDID_HOME`
+  ```bash
+  IDID_HOME=/path/to/idid-data npx useidid
+  ```
+- **单独指定 SQLite 文件路径**（适用于 `serve`、`sync`、`stats`、`mcp`）：传入 `--db`
+  ```bash
+  idid serve --db /path/to/custom.db
+  ```
+
+## 支持的 Agent
+
+| Agent | 状态 | 默认会话路径 | 采集内容 |
+| --- | --- | --- | --- |
+| **Claude Code** | **支持** | `~/.claude/projects` | 主/子代理树、分叉去重、回合、工具调用、人工批准与用量 |
+| **Codex** | **支持** | `~/.codex/sessions`（+ `state_5.sqlite`） | 主/子/系统线程、回合边界、工具调用、仓库地址与标题 |
+| **Antigravity** | **支持** | `~/.gemini/antigravity` | 会话记录、子代理父子链、步骤、工具调用与用量 |
+| **OpenCode** | **支持** | `~/.local/share/opencode` | SQLite 与旧版 JSON 会话、回合、工具与 Token |
+| **DeepSeek Harness (DSH)** | **支持** | `~/.dsh` / `~/.local/share/dsh` | JSONL 与 SQLite 会话、用户与工具回合、用量 |
+| **Pi (`pi-coding-agent`)** | **实验性（Beta）** | `~/.pi/agent/sessions` | 树状 JSONL 会话 *（按规范实现，欢迎提供真实会话反馈）* |
+
+想接入 **Cursor**、**Windsurf**、**Cline** 或其他工具？参照 [CONTRIBUTING.md 中的 6 步接入指南](CONTRIBUTING.md#how-to-add-a-new-agent-parser) 即可扩展。
+
+## 开放可扩展架构：采集 → 核心 → 插件
+
+`idid` 不只是一个封闭看板，而是一套面向 AI 编程记录的开放的三层结构：
+
+```text
+采集层（本机 + SSH）            核心数据层（本地 SQLite）       消费层（开放可替换）
+──────────────────             ──────────────────────        ──────────────────────
+Claude Code · Codex       ──▶  sessions · turns         ──▶  15 个本地 MCP 工具（stdio）
+Antigravity · OpenCode         tool_calls · topics           10 个内置 SKILL.md 插件
+DSH · Pi · 自定义解析器          annotations · insights        Web 界面 · ~/.idid/plugins/*.md
+```
+
+内置的全部 AI 能力——自动归类、整理全部事情、日报/周报/月报与 4 套深度复盘视角——全都是基于这 **15 个本地 MCP 工具**搭出来的标准 Markdown `SKILL.md`，没有写死在代码里的黑盒 Prompt，也没有内置模型 SDK。你可以随时查看、改写内置 Skill，或者直接在 `~/.idid/plugins/` 里放一个 Markdown 文件扩展自己的专属分析。
+
+例如，把下面 15 行内容保存为 `~/.idid/plugins/resume-highlights.md`，就能按需从近 30 天真实会话里提炼技术亮点与简历素材：
+
+```markdown
+---
+name: resume-highlights
+description: Distill concrete engineering achievements from the last 30 days of sessions.
+readMode: dialogue
+---
+
+# 30 天技术亮点与简历素材提炼
+
+通过已连接的 `idid` MCP 工具，从我近 30 天的真实协作记录里提炼可写进简历或晋升材料的技术成果：
+
+1. 调用 `stats` 和 `overview` 获取近 30 天按专注时长排序的核心事情与仓库。
+2. 挑出投入最高的 3–5 场关键会话，调用 `read_session(sessionId, mode: "dialogue")` 核实真实改动与数据指标。
+3. 用自然中文输出 4–6 条亮点（按「背景问题 → 关键取舍 → 量化结果」组织），每条附上对应的 `sessionId` 出处。
+4. 严禁编造数据；整理完毕后直接输出或通过 `write_insight` 存回本地。
+```
+
+## MCP 与 Skills 接入
+
+`idid` 内置标准 stdio MCP Server 与 10 个开箱即用的分析 Skill（归类新对话、整理全部事情、进展总结、多周期报告及 4 套深度洞察）。
+
+### 接入本地 MCP Server
+
+把下面配置粘进任意支持 MCP 的客户端（Claude Code、Codex、Antigravity、Cursor 等）：
+
+```json
+{
+  "mcpServers": {
+    "idid": {
+      "command": "idid",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+如果直接从本地克隆的源码目录运行，把 `command` / `args` 指向 `scripts/idid.mjs`（或构建后的 `dist/cli.js`）即可：
+
+```json
+{
+  "mcpServers": {
+    "idid": {
+      "command": "node",
+      "args": ["/path/to/idid/scripts/idid.mjs", "mcp"]
+    }
+  }
+}
+```
+
+### 安装内置 Skills
+
+推荐通过通用 `skills` 命令安装：
+
+```bash
+npx skills add useidid/idid
+```
+
+也可以离线将内置 Skills 安装到 `~/.agents/skills`、`~/.claude/skills` 与 `~/.codex/skills`：
+
+```bash
+# 若已通过 npm install -g useidid 全局安装
+idid install-skill
+
+# 或在源码仓库目录运行
+node scripts/idid.mjs install-skill
+```
+
+## 多机 SSH 与隐私承诺
+
+- **免远端常驻服务的多机采集**：在网页 **设置 → 数据源** 里可直接添加、测试并管理远程 SSH 主机（支持 `user@host` 或 `~/.ssh/config` 别名），增量拉取远端会话到本地汇总，不需要在远端常驻任何进程。
+- **100% 本地运行**：所有数据只保存在 `~/.idid/idid.db`（目录权限 `0700`），Web 服务默认仅监听 `127.0.0.1`，零遥测、零云端上传。
+- **入库前自动密钥脱敏**：API Key、Bearer Token、PEM 私钥和带密码的连接串在落库前自动脱敏（`src/redact.ts`）。
+- **项目级隐私档位**：可按仓库或路径设置「只留统计（不存正文）」或「忽略采集（不入库并清理历史）」。
+
+完整安全架构与漏洞反馈方式见 [SECURITY.md](SECURITY.md)。
+
+## 质量门禁
+
+每次改动均由 6 层自动化门禁守护：
+
+```bash
+npm run check:all
+```
+
+1. `typecheck` — 前后端严格 TypeScript 类型检查。
+2. `build:web` — 前端 Vite 生产构建。
+3. `check:privacy` — 全仓扫描，拦截真实密钥、个人路径、内网域名或未授权截图。
+4. `check:ui` — 强制校验界面红线（零原生 `<select>`、图标与文案规范）。
+5. `test` — 基于 Node 内置 `node:test` 的完整单测与集成测试。
+6. `test:e2e` — 无头 Chromium 实跑核心页面、弹窗与布局几何校验，要求 0 报错。
+
+## 社区
+
+欢迎在 [LINUX DO](https://linux.do) 社区或 GitHub Issues 交流使用体验、提交新 Agent 解析器与改进建议。
+
+## 开源协议
+
+[MIT](LICENSE)

@@ -1,0 +1,64 @@
+{
+  "name": "useidid",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Local-first work logbook & reflection mirror for all your AI coding agents.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/useidid/idid.git"
+  },
+  "homepage": "https://github.com/useidid/idid#readme",
+  "bugs": {
+    "url": "https://github.com/useidid/idid/issues"
+  },
+  "type": "module",
+  "bin": {
+    "idid": "./bin/idid.mjs",
+    "useidid": "./bin/idid.mjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "web/dist",
+    "skills",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "claude-code",
+    "codex",
+    "mcp",
+    "sqlite",
+    "local-first",
+    "developer-tools",
+    "work-log"
+  ],
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "start": "node scripts/idid.mjs start",
+    "demo": "node scripts/idid.mjs demo",
+    "typecheck": "tsc --noEmit && npm --prefix web run typecheck",
+    "build:server": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(fs => { fs.chmodSync('dist/cli.js', 0o755); if (fs.existsSync('bin/idid.mjs')) fs.chmodSync('bin/idid.mjs', 0o755); })\"",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:server && npm run build:web",
+    "prepublishOnly": "npm run build && npm run check:privacy && npm run check:ui && npm test",
+    "check:privacy": "node scripts/check-privacy.mjs",
+    "check:ui": "node scripts/check-ui.mjs",
+    "test": "node scripts/run-tests.mjs",
+    "test:e2e": "node test/e2e/run-e2e.mjs",
+    "check:all": "npm run typecheck && npm run build:web && npm run check:privacy && npm run check:ui && npm test && npm run test:e2e",
+    "sync": "node scripts/idid.mjs sync",
+    "serve": "node scripts/idid.mjs serve",
+    "stats": "node scripts/idid.mjs stats",
+    "mcp": "node scripts/idid.mjs mcp"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2"
+  }
+}

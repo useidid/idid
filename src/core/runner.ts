@@ -1,0 +1,1697 @@
+import { randomUUID } from 'node:crypto';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { accessSync, constants, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { resolveCliEntry } from '../config.ts';
+import type { CliRunnerId, CliRunnerKind, RunnerConfig } from '../config.ts';
+import { InputError } from '../errors.ts';
+import { INTERNAL_RUN_MARKER } from '../ingest.ts';
+import { all } from '../schema.ts';
+import type { PromptPlugin } from './plugins.ts';
+import { preparePluginRun } from './plugins.ts';
+import { pendingAutoClassifyIds } from './web.ts';
+import { setRunMeta, undoRun } from './write.ts';
+
+export type RunnerStatus = 'installed' | 'not_installed';
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  defaultEffort: string | null;
+  supportedEfforts: string[];
+  effortEmbedded?: boolean;
+}
+
+export interface DetectedRunner {
+  id: CliRunnerId;
+  name: string;
+  installed: boolean;
+  path: string | null;
+  status: RunnerStatus;
+  statusNote: string;
+  loginCommand: string;
+  defaultModel: string | null;
+  defaultModelLabel: string;
+  defaultEffort: string | null;
+  effortSupported: boolean;
+  allowCustomModel: boolean;
+}
+
+export interface RunnerModelsResponse {
+  runnerId: CliRunnerId;
+  models: ModelOption[];
+  loading: boolean;
+  cached: boolean;
+}
+
+export interface JobTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens: number;
+  costUsd?: number | null;
+}
+
+export interface JobSummary {
+  topicsCreated: number;
+  linksAdded: number;
+  annotationsAdded: number;
+  insightsAdded: number;
+  message: string;
+}
+
+export type JobStatus = 'running' | 'completed' | 'stopped' | 'failed' | 'cancelled';
+export type RunBatchMode = 'single' | 'continuous';
+export type StopMode = 'graceful' | 'force';
+
+export interface RunnerJob {
+  id: string;
+  pluginId: string;
+  pluginName: string;
+  cli: CliRunnerId;
+  model: string | null;
+  effort: string | null;
+  trigger: 'manual' | 'schedule';
+  mode: RunBatchMode;
+  batchSize: number;
+  batchIndex: number;
+  estimatedBatches: number;
+  processedCount: number;
+  remainingCount: number | null;
+  stopRequested: StopMode | null;
+  status: JobStatus;
+  phase: string;
+  startedAt: number;
+  endedAt: number | null;
+  logs: string[];
+  runIds: string[];
+  createdTopicIds: string[];
+  targetKey: string;
+  tokenUsage: JobTokenUsage | null;
+  summary: JobSummary | null;
+  undone: boolean;
+  error: string | null;
+}
+
+export const MAX_CONCURRENT_JOBS = 4;
+
+export function jobConflictProfile(pluginId: string, topicId?: string): {
+  lockDomain: string | null;
+  targetKey: string;
+} {
+  if (pluginId === 'auto-classify' || pluginId === 'topic-consolidate') {
+    return { lockDomain: 'topic-tree', targetKey: 'topic-tree' };
+  }
+  if (pluginId === 'topic-progress') {
+    return { lockDomain: null, targetKey: `topic-progress:${topicId ?? 'all'}` };
+  }
+  return { lockDomain: null, targetKey: pluginId };
+}
+
+function allowedAnalyzersForPlugin(pluginId: string): Set<string> | null {
+  switch (pluginId) {
+    case 'auto-classify':
+      return new Set(['topics', 'summary', 'outcome', 'topic-progress', 'topic-update']);
+    case 'topic-consolidate':
+      return new Set(['topic-merge', 'topic-delete', 'topic-update', 'topic-progress', 'topics', 'summary', 'outcome']);
+    case 'topic-progress':
+      return new Set(['topic-progress']);
+    case 'insight-double-loop':
+      return new Set(['insight:double-loop']);
+    case 'insight-drucker':
+      return new Set(['insight:drucker']);
+    case 'insight-munger':
+      return new Set(['insight:munger']);
+    case 'insight-aar':
+      return new Set(['insight:aar']);
+    case 'self-mirror':
+      return new Set(['self-mirror']);
+    case 'weekly-report':
+      return new Set(['daily', 'weekly', 'monthly']);
+    default:
+      return null;
+  }
+}
+
+function pluginMayCreateTopics(pluginId: string): boolean {
+  return pluginId === 'auto-classify' || pluginId === 'topic-consolidate' || allowedAnalyzersForPlugin(pluginId) === null;
+}
+
+type JobListener = (job: RunnerJob) => void;
+
+interface DefaultsResult {
+  defaultModel: string | null;
+  defaultModelLabel: string;
+  defaultEffort: string | null;
+}
+
+interface SpawnSpec {
+  cmd: string;
+  args: string[];
+  stdinText: string | null;
+  cleanupFiles: string[];
+  cwd: string;
+}
+
+export interface ParsedUsageDelta {
+  mode: 'add' | 'replace';
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens: number;
+  costUsd?: number | null;
+}
+
+export interface ParsedStreamEvent {
+  phase: string | null;
+  fatalError?: string;
+  usage?: ParsedUsageDelta;
+}
+
+interface RunnerSpec {
+  id: CliRunnerId;
+  name: string;
+  binaries: string[];
+  loginCommand: string;
+  effortSupported: boolean;
+  allowCustomModel: boolean;
+  inspectDefaults: (home: string) => DefaultsResult;
+  listLocalModels: (home: string) => ModelOption[];
+  buildSpawn: (ctx: {
+    binaryPath: string;
+    model: string | null;
+    effort: string | null;
+    defaultModel: string | null;
+    prompt: string;
+    cliTsPath: string;
+    dbPath: string;
+    jobId: string;
+    repoDir: string;
+    home: string;
+    allowSideEffects: boolean;
+  }) => SpawnSpec;
+  parseEvent: (line: string) => ParsedStreamEvent;
+}
+
+const MAX_JOBS = 20;
+const MAX_LOGS = 80;
+const AGY_MODELS_TTL_MS = 10 * 60_000;
+
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+export function hasEmbeddedAgyEffort(model: string | null | undefined): boolean {
+  if (!model) return false;
+  return /(?:-(?:none|low|medium|high|xhigh|max)|\((?:None|Low|Medium|High|XHigh|Max)\))$/i.test(model.trim());
+}
+
+function extractEmbeddedAgyEffort(model: string | null | undefined): string | null {
+  if (!model) return null;
+  const match = /(?:-(none|low|medium|high|xhigh|max)|\((None|Low|Medium|High|XHigh|Max)\))$/i.exec(model.trim());
+  return (match?.[1] ?? match?.[2])?.toLowerCase() ?? null;
+}
+
+function isExecutable(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findBinary(name: string, envPath = process.env.PATH ?? '', home = homedir()): string | null {
+  const extraDirs = [join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), '/usr/local/bin', '/usr/bin'];
+  const dirs = [...envPath.split(':').filter(Boolean), ...extraDirs];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const full = join(dir, name);
+    if (isExecutable(full)) return full;
+  }
+  return null;
+}
+
+function findAnyBinary(names: string[], envPath: string, home: string): string | null {
+  for (const name of names) {
+    const hit = findBinary(name, envPath, home);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function parseTomlTopString(filePath: string, key: string): string | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const text = readFileSync(filePath, 'utf8');
+    const re = new RegExp(`^\\s*${key}\\s*=\\s*["']([^"']+)["']`);
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      if (trimmed.startsWith('[')) break; // stop at first TOML section
+      const m = re.exec(trimmed);
+      if (m?.[1]) return m[1];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readModelsCache(filePath: string): ModelOption[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as
+      | {
+          models?: {
+            slug?: string;
+            display_name?: string;
+            default_reasoning_level?: string | null;
+            supported_reasoning_levels?: (string | { effort?: string })[];
+            visibility?: string;
+          }[];
+        }
+      | {
+          slug?: string;
+          display_name?: string;
+          default_reasoning_level?: string | null;
+          supported_reasoning_levels?: (string | { effort?: string })[];
+          visibility?: string;
+        }[];
+    const items = Array.isArray(parsed) ? parsed : (parsed.models ?? []);
+    const out: ModelOption[] = [];
+    const seen = new Set<string>();
+    for (const m of items) {
+      if (!m?.slug || m.visibility === 'hide' || seen.has(m.slug)) continue;
+      seen.add(m.slug);
+      const supported = (m.supported_reasoning_levels ?? [])
+        .map((x) => (typeof x === 'string' ? x : x?.effort))
+        .filter((x): x is string => typeof x === 'string' && x.length > 0);
+      out.push({
+        id: m.slug,
+        label: m.display_name && m.display_name !== m.slug ? `${m.display_name} (${m.slug})` : m.slug,
+        defaultEffort: typeof m.default_reasoning_level === 'string' ? m.default_reasoning_level : null,
+        supportedEfforts: supported,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function parseAgyModelsOutput(stdout: string): ModelOption[] {
+  const out: ModelOption[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('Fetching') || line.startsWith('Error')) continue;
+    const parts = line.split(/\t+/);
+    const id = parts[0]?.trim();
+    const label = parts[1]?.trim() || id;
+    if (!id || seen.has(id) || /\s/.test(id)) continue;
+    seen.add(id);
+    const embedded = hasEmbeddedAgyEffort(id) || hasEmbeddedAgyEffort(label);
+    out.push({
+      id,
+      label: label!,
+      defaultEffort: extractEmbeddedAgyEffort(id) ?? extractEmbeddedAgyEffort(label),
+      supportedEfforts: embedded ? [] : [...AGY_EFFORTS],
+      effortEmbedded: embedded,
+    });
+  }
+  return out;
+}
+
+function isAuthFailureMessage(msg: string): boolean {
+  return /oauth|unauthoriz|authenticat|401|refresh token|sign in again|login_expired|not logged in/i.test(msg);
+}
+
+function needsStripTypesFlag(nodeVersion = process.versions.node): boolean {
+  const parts = nodeVersion.split('.').map(Number);
+  const major = parts[0] ?? 22;
+  const minor = parts[1] ?? 0;
+  return major === 22 && minor < 18;
+}
+
+function mcpArgs(cliTsPath: string, dbPath: string): string[] {
+  const prefix =
+    cliTsPath.endsWith('.ts') && needsStripTypesFlag()
+      ? ['--experimental-strip-types', '--disable-warning=ExperimentalWarning']
+      : [];
+  return [...prefix, cliTsPath, 'mcp', '--db', dbPath];
+}
+
+function tomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+function numField(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+function addTokenUsage(base: JobTokenUsage | null, delta: JobTokenUsage | null): JobTokenUsage | null {
+  if (!base && !delta) return null;
+  if (!base) return delta ? { ...delta } : null;
+  if (!delta) return { ...base };
+  const inputTokens = base.inputTokens + delta.inputTokens;
+  const outputTokens = base.outputTokens + delta.outputTokens;
+  const cacheReadTokens = (base.cacheReadTokens ?? 0) + (delta.cacheReadTokens ?? 0);
+  const cacheWriteTokens = (base.cacheWriteTokens ?? 0) + (delta.cacheWriteTokens ?? 0);
+  const totalTokens = base.totalTokens + delta.totalTokens;
+  const costUsd =
+    typeof base.costUsd === 'number' || typeof delta.costUsd === 'number'
+      ? (base.costUsd ?? 0) + (delta.costUsd ?? 0)
+      : null;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    totalTokens,
+    ...(costUsd !== null ? { costUsd } : {}),
+  };
+}
+
+function applyUsageDelta(current: JobTokenUsage | null, delta: ParsedUsageDelta): JobTokenUsage {
+  const next: JobTokenUsage = {
+    inputTokens: delta.inputTokens,
+    outputTokens: delta.outputTokens,
+    ...(delta.cacheReadTokens ? { cacheReadTokens: delta.cacheReadTokens } : {}),
+    ...(delta.cacheWriteTokens ? { cacheWriteTokens: delta.cacheWriteTokens } : {}),
+    totalTokens: delta.totalTokens,
+    ...(typeof delta.costUsd === 'number' ? { costUsd: delta.costUsd } : {}),
+  };
+  if (delta.mode === 'replace') return next;
+  return addTokenUsage(current, next)!;
+}
+
+const MCP_TOOL_PHASE_LABELS: Record<string, string> = {
+  list_topics: '正在查看已有事情列表…',
+  overview: '正在浏览待整理对话…',
+  stats: '正在读取时长与分布统计…',
+  read_session: '正在细读关键对话原话…',
+  read_human_inputs: '正在细读关键对话原话…',
+  upsert_topic: '正在创建或更新事情…',
+  link_topics: '正在保存对话归属…',
+  merge_topics: '正在整理合并事情…',
+  delete_topic: '正在整理合并事情…',
+  write_annotation: '正在写入对话小结…',
+  write_topic_progress: '正在更新事情进展…',
+  write_insight: '正在写入分析报告…',
+  get_topic_detail: '正在查看事情详情…',
+  list_insights: '正在查看历史报告与洞察…',
+  undo_run: '正在撤销上一次写入…',
+};
+
+/** Maps any raw MCP tool name (with optional `mcp__idid__` / `idid.` / `idid:` prefix) to a plain human-friendly phase message. */
+export function formatMcpToolPhase(rawToolName: string): string {
+  const cleaned = rawToolName
+    .trim()
+    .replace(/^mcp__[^_]+__/, '')
+    .replace(/^idid[.:/]/, '')
+    .toLowerCase();
+  return MCP_TOOL_PHASE_LABELS[cleaned] ?? `正在调用工具：${cleaned || rawToolName}`;
+}
+
+function parseCodexLikeEvent(label: string, line: string): ParsedStreamEvent {
+  const trimmed = line.trim();
+  if (!trimmed) return { phase: null };
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    if (type === 'thread.started') return { phase: `已连接 ${label}，开始分析…` };
+    if (type === 'turn.started') return { phase: '正在读取会话与事项上下文…' };
+    if (type === 'turn.completed') {
+      const u = obj.usage as Record<string, unknown> | undefined;
+      if (u && typeof u === 'object') {
+        const inputTokens = numField(u.input_tokens);
+        const outputTokens = numField(u.output_tokens);
+        const cacheReadTokens = numField(u.cached_input_tokens ?? u.cache_read_input_tokens);
+        const cacheWriteTokens = numField(u.cache_creation_input_tokens ?? u.cache_write_tokens);
+        const explicitTotal = numField(u.total_tokens);
+        const totalTokens = explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens;
+        if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+          return {
+            phase: null,
+            usage: {
+              mode: 'add',
+              inputTokens,
+              outputTokens,
+              ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+              ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+              totalTokens,
+            },
+          };
+        }
+      }
+      return { phase: null };
+    }
+    if (type === 'turn.failed') {
+      const errObj = obj.error as Record<string, unknown> | undefined;
+      const msg = String(errObj?.message ?? obj.message ?? `${label} turn failed`);
+      return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg };
+    }
+    if (type === 'error' && typeof obj.message === 'string') {
+      return { phase: `执行错误：${obj.message.slice(0, 140)}`, fatalError: obj.message };
+    }
+    const item = obj.item as Record<string, unknown> | undefined;
+    if (item && typeof item === 'object') {
+      const itemType = String(item.type ?? '');
+      if (itemType === 'mcp_tool_call') {
+        const tool = String(item.tool ?? item.name ?? 'idid');
+        return { phase: formatMcpToolPhase(tool) };
+      }
+      if (itemType === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+        return { phase: item.text.trim().slice(0, 120) };
+      }
+    }
+    return { phase: null };
+  } catch {
+    return { phase: trimmed.length <= 140 ? trimmed : `${trimmed.slice(0, 140)}…` };
+  }
+}
+
+function extractClaudeUsage(obj: Record<string, unknown>): ParsedUsageDelta | undefined {
+  const u = obj.usage as Record<string, unknown> | undefined;
+  if (!u || typeof u !== 'object') return undefined;
+  const inputTokens = numField(u.input_tokens);
+  const outputTokens = numField(u.output_tokens);
+  const cacheReadTokens = numField(u.cache_read_input_tokens ?? u.cached_input_tokens);
+  const cacheWriteTokens = numField(u.cache_creation_input_tokens ?? u.cache_write_tokens);
+  const explicitTotal = numField(u.total_tokens);
+  const totalTokens =
+    explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+  if (totalTokens <= 0) return undefined;
+  const costUsd = typeof obj.total_cost_usd === 'number' && Number.isFinite(obj.total_cost_usd) ? obj.total_cost_usd : null;
+  return {
+    mode: 'replace',
+    inputTokens,
+    outputTokens,
+    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    totalTokens,
+    ...(costUsd !== null ? { costUsd } : {}),
+  };
+}
+
+function parseClaudeEvent(line: string): ParsedStreamEvent {
+  const trimmed = line.trim();
+  if (!trimmed) return { phase: null };
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    if (type === 'system') return { phase: '已连接 Claude Code，开始分析…' };
+    if (type === 'result') {
+      const usage = extractClaudeUsage(obj);
+      if (obj.is_error === true) {
+        const msg =
+          typeof obj.result === 'string' && obj.result.trim() ? obj.result.trim() : 'Claude Code returned an error';
+        return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg, ...(usage ? { usage } : {}) };
+      }
+      const phase = typeof obj.result === 'string' && obj.result.trim() ? obj.result.trim().slice(0, 140) : null;
+      return { phase, ...(usage ? { usage } : {}) };
+    }
+    if (type === 'assistant') {
+      const msg = obj.message as Record<string, unknown> | undefined;
+      const content = Array.isArray(msg?.content) ? msg.content : [];
+      for (const part of content) {
+        if (typeof part === 'object' && part !== null) {
+          const rec = part as Record<string, unknown>;
+          if (rec.type === 'tool_use' && typeof rec.name === 'string') {
+            return { phase: formatMcpToolPhase(rec.name) };
+          }
+          if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
+            const textVal = rec.text.trim();
+            if (obj.is_api_error_message === true) {
+              return { phase: `执行失败：${textVal.slice(0, 140)}`, fatalError: textVal };
+            }
+            return { phase: textVal.slice(0, 120) };
+          }
+        }
+      }
+    }
+    return { phase: null };
+  } catch {
+    return { phase: trimmed.length <= 140 ? trimmed : `${trimmed.slice(0, 140)}…` };
+  }
+}
+
+function parseAgyEvent(line: string): ParsedStreamEvent {
+  const trimmed = line.trim();
+  if (!trimmed) return { phase: null };
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const event = String(obj.event ?? '');
+    if (event === 'init') return { phase: '已连接 Antigravity CLI，开始分析…' };
+    if (event === 'step_update') {
+      const step = obj.step_update as Record<string, unknown> | undefined;
+      if (step && typeof step === 'object') {
+        const stepType = String(step.step_type ?? '');
+        if (stepType === 'tool' && step.state === 'ACTIVE') {
+          const info = step.tool_info as Record<string, unknown> | undefined;
+          const params = info?.parameters as Record<string, unknown> | undefined;
+          if (step.tool_name === 'call_mcp_tool' && typeof params?.ToolName === 'string') {
+            return { phase: formatMcpToolPhase(params.ToolName) };
+          }
+          if (typeof step.tool_name === 'string') {
+            return { phase: formatMcpToolPhase(step.tool_name) };
+          }
+        }
+        if (stepType === 'agent_response' && step.state === 'DONE' && typeof step.text_delta === 'string') {
+          const t = step.text_delta.trim();
+          if (t) return { phase: t.slice(0, 120) };
+        }
+      }
+      return { phase: null };
+    }
+    if (event === 'result') {
+      const res = obj.result as Record<string, unknown> | undefined;
+      if (res && typeof res === 'object') {
+        const u = res.usage as Record<string, unknown> | undefined;
+        let usage: ParsedUsageDelta | undefined;
+        if (u && typeof u === 'object') {
+          const inputTokens = numField(u.input_tokens);
+          const outputTokens = numField(u.output_tokens);
+          const cacheReadTokens = numField(u.cache_read_tokens ?? u.cached_input_tokens);
+          const cacheWriteTokens = numField(u.cache_write_tokens);
+          const explicitTotal = numField(u.total_tokens);
+          const totalTokens = explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens;
+          if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+            usage = {
+              mode: 'replace',
+              inputTokens,
+              outputTokens,
+              ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+              ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+              totalTokens,
+            };
+          }
+        }
+        const status = String(res.status ?? '');
+        if (status && status !== 'SUCCESS') {
+          const msg = String(res.error ?? res.response ?? `Antigravity ended with ${status}`);
+          return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg, ...(usage ? { usage } : {}) };
+        }
+        if (typeof res.response === 'string' && res.response.trim()) {
+          return { phase: res.response.trim().slice(0, 140), ...(usage ? { usage } : {}) };
+        }
+        return { phase: null, ...(usage ? { usage } : {}) };
+      }
+      return { phase: null };
+    }
+    if (event === 'error' && typeof obj.error === 'string') {
+      return { phase: `执行失败：${obj.error.slice(0, 140)}`, fatalError: obj.error };
+    }
+    return { phase: null };
+  } catch {
+    if (/^error:/i.test(trimmed)) return { phase: trimmed.slice(0, 140), fatalError: trimmed };
+    return { phase: trimmed.length <= 140 ? trimmed : `${trimmed.slice(0, 140)}…` };
+  }
+}
+
+/** Public stream-event parser helper for tests and diagnostics. */
+export function parseCliStreamEvent(cli: CliRunnerId, line: string): ParsedStreamEvent {
+  if (cli === 'claude') return parseClaudeEvent(line);
+  if (cli === 'agy') return parseAgyEvent(line);
+  return parseCodexLikeEvent('Codex', line);
+}
+
+function ensureAgyIdidMcp(binaryPath: string, nodeBin: string, argsForMcp: string[], home: string): void {
+  const mcpConfigPath = join(home, '.gemini', 'config', 'mcp_config.json');
+  if (existsSync(mcpConfigPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(mcpConfigPath, 'utf8')) as {
+        mcpServers?: Record<string, { command?: string; args?: string[]; disabled?: boolean }>;
+      };
+      const existing = parsed.mcpServers?.idid;
+      if (
+        existing &&
+        !existing.disabled &&
+        existing.command === nodeBin &&
+        JSON.stringify(existing.args ?? []) === JSON.stringify(argsForMcp)
+      ) {
+        return;
+      }
+    } catch {
+      // fall through to agy mcp add
+    }
+  }
+  const done = spawnSync(binaryPath, ['mcp', 'add', 'idid', '--', nodeBin, ...argsForMcp], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  if (done.status !== 0) {
+    throw new InputError(`无法为 agy 自动挂载 idid MCP：${done.stderr.trim() || `exit ${done.status}`}`);
+  }
+}
+
+function readAgyDefaultModel(home: string): string | null {
+  const settingsPath = join(home, '.gemini', 'antigravity-cli', 'settings.json');
+  if (!existsSync(settingsPath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(settingsPath, 'utf8')) as { model?: string };
+    return typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Declarative registry of supported local agent CLIs.
+ * Adding future runners (opencode, pi, dsh, ...) only requires adding an entry here.
+ */
+const RUNNER_SPECS: readonly RunnerSpec[] = [
+  {
+    id: 'codex',
+    name: 'Codex CLI',
+    binaries: ['codex'],
+    loginCommand: 'codex login',
+    effortSupported: true,
+    allowCustomModel: true,
+    inspectDefaults() {
+      // codex exec passes --ignore-user-config so it does NOT read ~/.codex/config.toml unless explicit flags are given.
+      return {
+        defaultModel: null,
+        defaultModelLabel: 'CLI 内置默认（不读 user config）',
+        defaultEffort: null,
+      };
+    },
+    listLocalModels(home) {
+      const models = readModelsCache(join(home, '.codex', 'models_cache.json'));
+      const cfgModel = parseTomlTopString(join(home, '.codex', 'config.toml'), 'model');
+      if (cfgModel && !models.some((m) => m.id === cfgModel)) {
+        models.unshift({
+          id: cfgModel,
+          label: `${cfgModel}（~/.codex/config.toml）`,
+          defaultEffort: parseTomlTopString(join(home, '.codex', 'config.toml'), 'model_reasoning_effort'),
+          supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        });
+      }
+      return models;
+    },
+    buildSpawn(ctx) {
+      const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
+      const tomlArgs = `[${argsForMcp.map(tomlString).join(',')}]`;
+      const args = [
+        'exec',
+        '--ephemeral',
+        '--ignore-user-config',
+        '--skip-git-repo-check',
+        '--json',
+        '-c',
+        `mcp_servers.idid.command=${tomlString(process.execPath)}`,
+        '-c',
+        `mcp_servers.idid.args=${tomlArgs}`,
+        '-c',
+        'mcp_servers.idid.enabled=true',
+        '-c',
+        'mcp_servers.idid.startup_timeout_sec=20',
+        '-c',
+        'mcp_servers.idid.tool_timeout_sec=120',
+      ];
+      if (ctx.model) args.push('-m', ctx.model);
+      if (ctx.effort) args.push('-c', `model_reasoning_effort=${tomlString(ctx.effort)}`);
+      args.push('-');
+      return { cmd: ctx.binaryPath, args, stdinText: ctx.prompt, cleanupFiles: [], cwd: ctx.repoDir };
+    },
+    parseEvent: (line) => parseCodexLikeEvent('Codex', line),
+  },
+  {
+    id: 'agy',
+    name: 'Antigravity CLI',
+    binaries: ['agy'],
+    loginCommand: 'agy login',
+    effortSupported: true,
+    allowCustomModel: true,
+    inspectDefaults(home) {
+      const model = readAgyDefaultModel(home);
+      return {
+        defaultModel: model,
+        defaultModelLabel: model ?? 'Antigravity 默认模型',
+        defaultEffort: extractEmbeddedAgyEffort(model),
+      };
+    },
+    listLocalModels(home) {
+      // Instant seed list shown before async `agy models` resolves
+      const def = readAgyDefaultModel(home);
+      const seed: ModelOption[] = [
+        { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', defaultEffort: 'low', supportedEfforts: [], effortEmbedded: true },
+        { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', defaultEffort: 'medium', supportedEfforts: [], effortEmbedded: true },
+        { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', defaultEffort: 'high', supportedEfforts: [], effortEmbedded: true },
+        { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', defaultEffort: 'xhigh', supportedEfforts: [], effortEmbedded: true },
+        { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)', defaultEffort: 'medium', supportedEfforts: [], effortEmbedded: true },
+        { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)', defaultEffort: 'medium', supportedEfforts: [], effortEmbedded: true },
+      ];
+      if (def && !seed.some((m) => m.id === def || m.label === def)) {
+        const embedded = hasEmbeddedAgyEffort(def);
+        seed.unshift({
+          id: def,
+          label: def,
+          defaultEffort: extractEmbeddedAgyEffort(def),
+          supportedEfforts: embedded ? [] : [...AGY_EFFORTS],
+          effortEmbedded: embedded,
+        });
+      }
+      return seed;
+    },
+    buildSpawn(ctx) {
+      const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
+      if (ctx.allowSideEffects) {
+        ensureAgyIdidMcp(ctx.binaryPath, process.execPath, argsForMcp, ctx.home);
+      }
+      const args = [
+        '--output-format',
+        'stream-json',
+        '--disable-slash-commands',
+        '--dangerously-skip-permissions',
+      ];
+      if (ctx.model) args.push('--model', ctx.model);
+      // Avoid passing conflicting --effort when the chosen/effective agy model already embeds a tier suffix.
+      const effectiveModel = ctx.model ?? ctx.defaultModel;
+      if (ctx.effort && !hasEmbeddedAgyEffort(effectiveModel)) {
+        args.push('--effort', ctx.effort);
+      }
+      // agy requires prompt as the value of -p
+      args.push('-p', ctx.prompt);
+      return { cmd: ctx.binaryPath, args, stdinText: null, cleanupFiles: [], cwd: ctx.repoDir };
+    },
+    parseEvent: parseAgyEvent,
+  },
+  {
+    id: 'claude',
+    name: 'Claude Code CLI',
+    binaries: ['claude'],
+    loginCommand: 'claude login',
+    effortSupported: true,
+    allowCustomModel: true,
+    inspectDefaults(home) {
+      const settingsPath = join(home, '.claude', 'settings.json');
+      let model: string | null = null;
+      let effort: string | null = null;
+      if (existsSync(settingsPath)) {
+        try {
+          const raw = JSON.parse(readFileSync(settingsPath, 'utf8')) as { model?: string; effortLevel?: string };
+          if (typeof raw.model === 'string' && raw.model.trim()) model = raw.model.trim();
+          if (typeof raw.effortLevel === 'string' && raw.effortLevel.trim()) effort = raw.effortLevel.trim();
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        defaultModel: model,
+        defaultModelLabel: model ?? 'Claude 默认模型',
+        defaultEffort: effort,
+      };
+    },
+    listLocalModels(home) {
+      const defs = this.inspectDefaults(home);
+      const list: ModelOption[] = [
+        { id: 'haiku', label: 'haiku（轻量极速）', defaultEffort: defs.defaultEffort, supportedEfforts: [...CLAUDE_EFFORTS] },
+        { id: 'sonnet', label: 'sonnet（均衡）', defaultEffort: defs.defaultEffort, supportedEfforts: [...CLAUDE_EFFORTS] },
+        { id: 'opus', label: 'opus（高推理）', defaultEffort: defs.defaultEffort, supportedEfforts: [...CLAUDE_EFFORTS] },
+      ];
+      if (defs.defaultModel && !list.some((m) => m.id === defs.defaultModel)) {
+        list.unshift({
+          id: defs.defaultModel,
+          label: `${defs.defaultModel}（当前默认）`,
+          defaultEffort: defs.defaultEffort,
+          supportedEfforts: [...CLAUDE_EFFORTS],
+        });
+      }
+      return list;
+    },
+    buildSpawn(ctx) {
+      const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
+      const tmpMcpFile = join(tmpdir(), `idid-mcp-${ctx.jobId}.json`);
+      writeFileSync(
+        tmpMcpFile,
+        JSON.stringify({ mcpServers: { idid: { command: process.execPath, args: argsForMcp } } }),
+        { mode: 0o600 },
+      );
+      const args = [
+        '-p',
+        '--no-session-persistence',
+        '--strict-mcp-config',
+        '--mcp-config',
+        tmpMcpFile,
+        '--allowedTools',
+        'mcp__idid__*',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+      ];
+      if (ctx.model) args.push('--model', ctx.model);
+      if (ctx.effort) args.push('--effort', ctx.effort);
+      return { cmd: ctx.binaryPath, args, stdinText: ctx.prompt, cleanupFiles: [tmpMcpFile], cwd: ctx.repoDir };
+    },
+    parseEvent: parseClaudeEvent,
+  },
+];
+
+const SPEC_BY_ID = new Map<CliRunnerId, RunnerSpec>(RUNNER_SPECS.map((s) => [s.id, s]));
+
+export function detectCliRunners(opts: { envPath?: string; home?: string } = {}): DetectedRunner[] {
+  const home = opts.home ?? homedir();
+  const envPath = opts.envPath ?? process.env.PATH ?? '';
+
+  return RUNNER_SPECS.map((spec): DetectedRunner => {
+    const binPath = findAnyBinary(spec.binaries, envPath, home);
+    const defaults = spec.inspectDefaults(home);
+    return {
+      id: spec.id,
+      name: spec.name,
+      installed: binPath !== null,
+      path: binPath,
+      status: binPath !== null ? 'installed' : 'not_installed',
+      statusNote: binPath !== null ? '已安装' : `未检测到 ${spec.binaries[0]} 可执行文件`,
+      loginCommand: spec.loginCommand,
+      defaultModel: defaults.defaultModel,
+      defaultModelLabel: defaults.defaultModelLabel,
+      defaultEffort: defaults.defaultEffort,
+      effortSupported: spec.effortSupported,
+      allowCustomModel: spec.allowCustomModel,
+    };
+  }).sort((a, b) => Number(b.installed) - Number(a.installed));
+}
+
+export function resolveRunner(preferred: CliRunnerKind, detected: DetectedRunner[]): DetectedRunner | null {
+  if (preferred !== 'auto') {
+    const picked = detected.find((r) => r.id === preferred);
+    return picked && picked.installed ? picked : null;
+  }
+  return detected.find((r) => r.installed) ?? null;
+}
+
+function summarizeChanges(
+  db: DatabaseSync,
+  beforeRunIds: Set<string>,
+  beforeTopicIds: Set<string>,
+  pluginId: string,
+  pluginName: string,
+  provenanceEngine: string,
+  claimedRunIds: Set<string>,
+  tokenUsage: JobTokenUsage | null,
+  topicIdFilter?: string,
+): { runIds: string[]; createdTopicIds: string[]; summary: JobSummary } {
+  const allowedAnalyzers = allowedAnalyzersForPlugin(pluginId);
+  const candidates = all<{ id: string; analyzer: string }>(
+    db,
+    'SELECT id, analyzer FROM runs ORDER BY created_at ASC, rowid ASC',
+  ).filter((r) => !beforeRunIds.has(r.id) && !claimedRunIds.has(r.id));
+
+  const filtered = candidates.filter((r) => {
+    if (allowedAnalyzers && !allowedAnalyzers.has(r.analyzer)) return false;
+    if (pluginId === 'topic-progress' && topicIdFilter) {
+      const hit = all<{ c: number }>(
+        db,
+        `SELECT COUNT(*) AS c FROM insights WHERE run_id = ? AND json_extract(basis, '$.topicId') = ?`,
+        r.id,
+        topicIdFilter,
+      )[0];
+      if (!hit || Number(hit.c) === 0) return false;
+    }
+    return true;
+  });
+
+  const runIds = filtered.map((r) => r.id);
+  for (const rid of runIds) claimedRunIds.add(rid);
+
+  // Stamp exact CLI runner + model + effort into runs.engine for provenance and persist real tokenUsage if reported.
+  if (runIds.length > 0) {
+    const placeholders = runIds.map(() => '?').join(',');
+    db.prepare(`UPDATE runs SET engine = ? WHERE id IN (${placeholders})`).run(provenanceEngine, ...runIds);
+    if (tokenUsage && tokenUsage.totalTokens > 0) {
+      for (const rid of runIds) {
+        setRunMeta(db, rid, { tokenUsage });
+      }
+    }
+  }
+
+  const createdTopicIds = pluginMayCreateTopics(pluginId)
+    ? all<{ id: string }>(db, "SELECT id FROM topics WHERE source <> 'user'")
+        .filter((t) => !beforeTopicIds.has(t.id))
+        .map((t) => t.id)
+    : [];
+
+  return {
+    runIds,
+    createdTopicIds,
+    summary: buildJobSummary(db, runIds, createdTopicIds, pluginName),
+  };
+}
+
+function buildJobSummary(
+  db: DatabaseSync,
+  runIds: string[],
+  createdTopicIds: string[],
+  pluginName: string,
+): JobSummary {
+  let linksAdded = 0;
+  let annotationsAdded = 0;
+  let insightsAdded = 0;
+  let progressAdded = 0;
+  let mergesDone = 0;
+  let deletesDone = 0;
+  let updatesDone = 0;
+  if (runIds.length > 0) {
+    const placeholders = runIds.map(() => '?').join(',');
+    linksAdded = Number(
+      all<{ c: number }>(db, `SELECT COUNT(*) AS c FROM topic_links WHERE run_id IN (${placeholders})`, ...runIds)[0]
+        ?.c ?? 0,
+    );
+    annotationsAdded = Number(
+      all<{ c: number }>(db, `SELECT COUNT(*) AS c FROM annotations WHERE run_id IN (${placeholders})`, ...runIds)[0]
+        ?.c ?? 0,
+    );
+    insightsAdded = Number(
+      all<{ c: number }>(
+        db,
+        `SELECT COUNT(*) AS c FROM insights WHERE run_id IN (${placeholders}) AND kind <> 'topic-progress'`,
+        ...runIds,
+      )[0]?.c ?? 0,
+    );
+    progressAdded = Number(
+      all<{ c: number }>(
+        db,
+        `SELECT COUNT(*) AS c FROM insights WHERE run_id IN (${placeholders}) AND kind = 'topic-progress'`,
+        ...runIds,
+      )[0]?.c ?? 0,
+    );
+    mergesDone = Number(
+      all<{ c: number }>(
+        db,
+        `SELECT COUNT(*) AS c FROM runs WHERE id IN (${placeholders}) AND analyzer = 'topic-merge'`,
+        ...runIds,
+      )[0]?.c ?? 0,
+    );
+    deletesDone = Number(
+      all<{ c: number }>(
+        db,
+        `SELECT COUNT(*) AS c FROM runs WHERE id IN (${placeholders}) AND analyzer = 'topic-delete'`,
+        ...runIds,
+      )[0]?.c ?? 0,
+    );
+    updatesDone = Number(
+      all<{ c: number }>(
+        db,
+        `SELECT COUNT(*) AS c FROM runs WHERE id IN (${placeholders}) AND analyzer = 'topic-update'`,
+        ...runIds,
+      )[0]?.c ?? 0,
+    );
+  }
+
+  const parts: string[] = [];
+  if (mergesDone > 0) parts.push(`合并 ${mergesDone} 组事项`);
+  if (deletesDone > 0) parts.push(`清理 ${deletesDone} 个空壳/噪点事项`);
+  if (updatesDone > 0) parts.push(`调整 ${updatesDone} 个事项`);
+  if (createdTopicIds.length > 0) parts.push(`新建 ${createdTopicIds.length} 个事项`);
+  if (linksAdded > 0) parts.push(`关联 ${linksAdded} 条会话`);
+  if (annotationsAdded > 0) parts.push(`补充 ${annotationsAdded} 条小结/状态`);
+  if (progressAdded > 0) parts.push(`更新 ${progressAdded} 份进展总结`);
+  if (insightsAdded > 0) parts.push(`生成 ${insightsAdded} 份报告`);
+
+  const message =
+    parts.length > 0
+      ? `已完成「${pluginName}」：${parts.join('、')}`
+      : `已完成「${pluginName}」，当前没有需要新写入的变更`;
+
+  return {
+    topicsCreated: createdTopicIds.length,
+    linksAdded,
+    annotationsAdded,
+    insightsAdded: insightsAdded + progressAdded,
+    message,
+  };
+}
+
+export interface JobManagerOptions {
+  db: DatabaseSync;
+  dbPath: string;
+  repoDir: string;
+  timezone?: string;
+  home?: string;
+  /** Optional custom spawner for tests. */
+  spawnFn?: typeof spawn;
+  /** Optional runner detector override for tests. */
+  detectFn?: () => DetectedRunner[];
+}
+
+export class JobManager {
+  private readonly db: DatabaseSync;
+  private readonly dbPath: string;
+  private readonly repoDir: string;
+  private readonly timezone: string;
+  private readonly home: string;
+  private readonly spawnFn: typeof spawn;
+  private readonly isMockSpawn: boolean;
+  private readonly detectFn: () => DetectedRunner[];
+  private readonly jobs = new Map<string, RunnerJob>();
+  private readonly processes = new Map<string, ChildProcess>();
+  private readonly killTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly listeners = new Map<string, Set<JobListener>>();
+  private readonly claimedRunIds = new Set<string>();
+  private agyModelsCache: { fetchedAt: number; models: ModelOption[] } | null = null;
+  private agyModelsInflight: Promise<ModelOption[]> | null = null;
+
+  constructor(opts: JobManagerOptions) {
+    this.db = opts.db;
+    this.dbPath = opts.dbPath;
+    this.repoDir = opts.repoDir;
+    this.timezone = opts.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    this.home = opts.home ?? homedir();
+    this.spawnFn = opts.spawnFn ?? spawn;
+    this.isMockSpawn = opts.spawnFn !== undefined;
+    this.detectFn = opts.detectFn ?? (() => detectCliRunners({ home: this.home }));
+  }
+
+  detect(): DetectedRunner[] {
+    return this.detectFn();
+  }
+
+  private refreshAgyModelsAsync(binaryPath: string): Promise<ModelOption[]> {
+    if (this.agyModelsInflight) return this.agyModelsInflight;
+    const promise = new Promise<ModelOption[]>((resolvePromise) => {
+      execFile(
+        binaryPath,
+        ['models'],
+        { env: process.env, timeout: 25_000, maxBuffer: 512 * 1024 },
+        (err, stdout) => {
+          this.agyModelsInflight = null;
+          if (!err && stdout) {
+            const parsed = parseAgyModelsOutput(stdout);
+            if (parsed.length > 0) {
+              this.agyModelsCache = { fetchedAt: Date.now(), models: parsed };
+              resolvePromise(parsed);
+              return;
+            }
+          }
+          resolvePromise(this.agyModelsCache?.models ?? SPEC_BY_ID.get('agy')!.listLocalModels(this.home));
+        },
+      );
+    });
+    this.agyModelsInflight = promise;
+    return promise;
+  }
+
+  async listModels(id: CliRunnerId, opts: { fast?: boolean } = {}): Promise<RunnerModelsResponse> {
+    const spec = SPEC_BY_ID.get(id);
+    if (!spec) throw new InputError(`unknown runner: ${id}`);
+
+    if (id !== 'agy') {
+      return {
+        runnerId: id,
+        models: spec.listLocalModels(this.home),
+        loading: false,
+        cached: true,
+      };
+    }
+
+    const now = Date.now();
+    if (this.agyModelsCache && now - this.agyModelsCache.fetchedAt < AGY_MODELS_TTL_MS) {
+      return { runnerId: 'agy', models: this.agyModelsCache.models, loading: false, cached: true };
+    }
+
+    const detectedAgy = this.detect().find((r) => r.id === 'agy');
+    const fallback = spec.listLocalModels(this.home);
+    if (!detectedAgy?.installed || !detectedAgy.path || this.isMockSpawn) {
+      return { runnerId: 'agy', models: fallback, loading: false, cached: false };
+    }
+
+    const inflight = this.refreshAgyModelsAsync(detectedAgy.path);
+    if (opts.fast) {
+      return { runnerId: 'agy', models: fallback, loading: true, cached: false };
+    }
+    const fetched = await inflight;
+    return { runnerId: 'agy', models: fetched, loading: false, cached: this.agyModelsCache !== null };
+  }
+
+  list(): RunnerJob[] {
+    return [...this.jobs.values()].sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  get(id: string): RunnerJob | undefined {
+    return this.jobs.get(id);
+  }
+
+  runningJobs(): RunnerJob[] {
+    return [...this.jobs.values()].filter((j) => j.status === 'running');
+  }
+
+  runningJob(): RunnerJob | undefined {
+    return this.runningJobs()[0];
+  }
+
+  findConflict(pluginId: string, topicId?: string): { reason: string; job?: RunnerJob } | null {
+    const running = this.runningJobs();
+    if (running.length >= MAX_CONCURRENT_JOBS) {
+      return {
+        reason: `当前已有 ${running.length} 个任务并行运行（上限 ${MAX_CONCURRENT_JOBS} 个），请等待其中一个完成后再启动`,
+      };
+    }
+    const profile = jobConflictProfile(pluginId, topicId);
+    for (const active of running) {
+      const activeProfile = jobConflictProfile(active.pluginId, active.targetKey.startsWith('topic-progress:') ? active.targetKey.slice('topic-progress:'.length) : undefined);
+      if (profile.lockDomain && activeProfile.lockDomain === profile.lockDomain) {
+        return {
+          reason: `已有「${active.pluginName}」正在整理全部事情，请等它完成或先停止后再启动`,
+          job: active,
+        };
+      }
+      if (active.targetKey === profile.targetKey) {
+        return {
+          reason: `「${active.pluginName}」已在运行中，请等待它完成或先停止`,
+          job: active,
+        };
+      }
+    }
+    return null;
+  }
+
+  hasConflict(pluginId: string, topicId?: string): boolean {
+    return this.findConflict(pluginId, topicId) !== null;
+  }
+
+  subscribe(id: string, fn: JobListener): () => void {
+    const set = this.listeners.get(id) ?? new Set<JobListener>();
+    set.add(fn);
+    this.listeners.set(id, set);
+    return () => {
+      set.delete(fn);
+      if (set.size === 0) this.listeners.delete(id);
+    };
+  }
+
+  private emit(job: RunnerJob): void {
+    const set = this.listeners.get(job.id);
+    if (!set) return;
+    for (const fn of set) fn(job);
+  }
+
+  private pushLog(job: RunnerJob, line: string): void {
+    job.logs.push(line);
+    if (job.logs.length > MAX_LOGS) job.logs.splice(0, job.logs.length - MAX_LOGS);
+  }
+
+  start(opts: {
+    plugins: PromptPlugin[];
+    pluginId: string;
+    runnerConfig: RunnerConfig;
+    cliOverride?: CliRunnerKind;
+    modelOverride?: string | null;
+    effortOverride?: string | null;
+    from?: string;
+    to?: string;
+    fromMs?: number;
+    toMs?: number;
+    topicId?: string;
+    topicName?: string;
+    focus?: string;
+    lang?: 'zh' | 'en';
+    force?: boolean;
+    trigger?: 'manual' | 'schedule';
+    mode?: RunBatchMode;
+    batchSize?: number;
+  }): RunnerJob {
+    const conflict = this.findConflict(opts.pluginId, opts.topicId);
+    if (conflict) {
+      throw new InputError(conflict.reason);
+    }
+    const profile = jobConflictProfile(opts.pluginId, opts.topicId);
+
+    const detected = this.detect();
+    const preferred = opts.cliOverride ?? opts.runnerConfig.cli;
+    const runner = resolveRunner(preferred, detected);
+    if (!runner) {
+      throw new InputError(
+        preferred === 'auto'
+          ? '本机暂未检测到已安装的 Agent CLI，请先安装或改用「仅复制指令」'
+          : `本机未检测到已安装的 ${preferred} CLI，请先安装或改用「仅复制指令」`,
+      );
+    }
+
+    const spec = SPEC_BY_ID.get(runner.id)!;
+    const rawModel = opts.modelOverride !== undefined ? opts.modelOverride : opts.runnerConfig.model;
+    const model = rawModel && rawModel.trim() ? rawModel.trim() : null;
+    const rawEffort = opts.effortOverride !== undefined ? opts.effortOverride : (opts.runnerConfig.effort ?? null);
+    const effort = rawEffort && rawEffort.trim() ? rawEffort.trim() : null;
+
+    const mode: RunBatchMode = opts.pluginId === 'auto-classify' && opts.mode === 'continuous' ? 'continuous' : 'single';
+    const batchSize = Math.max(1, Math.min(100, Math.round(opts.batchSize ?? 45)));
+
+    const prepared = preparePluginRun(opts.plugins, opts.pluginId, {
+      from: opts.from,
+      to: opts.to,
+      fromMs: opts.fromMs,
+      toMs: opts.toMs,
+      topicId: opts.topicId,
+      topicName: opts.topicName,
+      focus: opts.focus,
+      lang: opts.lang,
+      force: opts.force,
+      dbPath: this.dbPath,
+      db: this.db,
+      timezone: this.timezone,
+    });
+
+    // Lock the exact pending session IDs at launch so concurrent SSH/scheduled syncs
+    // inserting new sessions mid-run never hijack or inflate remaining counts.
+    const snapshotIds: Set<string> | null =
+      opts.pluginId === 'auto-classify'
+        ? new Set(pendingAutoClassifyIds(this.db, { from: opts.fromMs, to: opts.toMs }))
+        : null;
+
+    const countRemaining = (): number => {
+      if (!snapshotIds) return 0;
+      const currentPending = pendingAutoClassifyIds(this.db, {
+        from: opts.fromMs,
+        to: opts.toMs,
+      });
+      let count = 0;
+      for (const sid of currentPending) {
+        if (snapshotIds.has(sid)) count += 1;
+      }
+      return count;
+    };
+
+    const initialRemaining = snapshotIds ? snapshotIds.size : null;
+    const initialEstimatedBatches =
+      mode === 'continuous' && initialRemaining !== null
+        ? Math.max(1, Math.ceil(initialRemaining / batchSize))
+        : 1;
+    const maxBatches = Math.min(initialEstimatedBatches + 1, 10);
+    const minMeaningfulProgress = batchSize >= 10 ? 3 : 1;
+    const estimatedBatches = initialEstimatedBatches;
+
+    const effectiveModelName = model ?? runner.defaultModel ?? 'default';
+    const effectiveEffortLabel =
+      runner.id === 'agy' && hasEmbeddedAgyEffort(model ?? runner.defaultModel) ? null : effort;
+    const provenanceEngine = [
+      'cli',
+      runner.id,
+      effectiveModelName,
+      ...(effectiveEffortLabel ? [effectiveEffortLabel] : []),
+    ].join(':');
+
+    const id = randomUUID();
+    const job: RunnerJob = {
+      id,
+      pluginId: prepared.pluginId,
+      pluginName: prepared.name,
+      cli: runner.id,
+      model: model ?? runner.defaultModel,
+      effort: effectiveEffortLabel ?? (model === null || model === runner.defaultModel ? runner.defaultEffort : null),
+      trigger: opts.trigger ?? 'manual',
+      mode,
+      batchSize,
+      batchIndex: 1,
+      estimatedBatches,
+      processedCount: 0,
+      remainingCount: initialRemaining,
+      stopRequested: null,
+      status: 'running',
+      phase:
+        mode === 'continuous'
+          ? `正在启动第 1/${estimatedBatches} 批（剩余 ${initialRemaining ?? 0} 条）…`
+          : `正在启动 ${runner.name}（${model ?? runner.defaultModelLabel}）…`,
+      startedAt: Date.now(),
+      endedAt: null,
+      logs: [
+        `启动执行器：${runner.name}（${runner.path}）· 模型：${model ?? runner.defaultModelLabel}${effectiveEffortLabel ? ` · 思考：${effectiveEffortLabel}` : ''}${mode === 'continuous' ? ` · 连续分批（预计 ${estimatedBatches} 批，待整理 ${initialRemaining ?? 0} 条）` : ''}`,
+      ],
+      runIds: [],
+      createdTopicIds: [],
+      targetKey: profile.targetKey,
+      tokenUsage: null,
+      summary: null,
+      undone: false,
+      error: null,
+    };
+
+    this.jobs.set(id, job);
+    if (this.jobs.size > MAX_JOBS) {
+      const oldest = [...this.jobs.values()]
+        .filter((j) => j.status !== 'running')
+        .sort((a, b) => a.startedAt - b.startedAt)[0];
+      if (oldest) this.jobs.delete(oldest.id);
+    }
+
+    const jobTopicIdsBefore = new Set(all<{ id: string }>(this.db, 'SELECT id FROM topics').map((t) => t.id));
+    const cliTsPath = resolveCliEntry(this.repoDir);
+    let completedBatchesUsage: JobTokenUsage | null = null;
+
+    const launchBatch = (batchNum: number) => {
+      if (job.status !== 'running') return;
+      const batchRunIdsBefore = new Set(all<{ id: string }>(this.db, 'SELECT id FROM runs').map((r) => r.id));
+      const batchRemainingBefore = opts.pluginId === 'auto-classify' ? countRemaining() : null;
+      let batchUsage: JobTokenUsage | null = null;
+
+      const batchNote =
+        mode === 'continuous'
+          ? `\n当前为连续分批第 ${batchNum} 批（每批最多处理 ${batchSize} 条未审阅对话，处理完这一批后立即结束本次调用；一次性闲聊或无需归类的对话也请调用 link_topics(sessionId, []) 标记已审阅，避免重复拉取）。`
+          : '';
+      const markedPrompt = `${INTERNAL_RUN_MARKER}\n${prepared.prompt}${batchNote}`;
+
+      const spawnSpec = spec.buildSpawn({
+        binaryPath: runner.path!,
+        model,
+        effort: effectiveEffortLabel,
+        defaultModel: runner.defaultModel,
+        prompt: markedPrompt,
+        cliTsPath,
+        dbPath: this.dbPath,
+        jobId: `${id}-b${batchNum}`,
+        repoDir: this.repoDir,
+        home: this.home,
+        allowSideEffects: !this.isMockSpawn,
+      });
+
+      const child = this.spawnFn(spawnSpec.cmd, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: process.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      this.processes.set(id, child);
+
+      const cleanup = () => {
+        const timer = this.killTimers.get(id);
+        if (timer) {
+          clearTimeout(timer);
+          this.killTimers.delete(id);
+        }
+        if (this.processes.get(id) === child) this.processes.delete(id);
+        for (const file of spawnSpec.cleanupFiles) {
+          try {
+            unlinkSync(file);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      let stdoutBuf = '';
+      let fatalError: string | null = null;
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        stdoutBuf += String(chunk);
+        const lines = stdoutBuf.split('\n');
+        stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          const parsed = spec.parseEvent(line);
+          if (parsed.fatalError) fatalError = parsed.fatalError;
+          let changed = false;
+          if (parsed.usage) {
+            batchUsage = applyUsageDelta(batchUsage, parsed.usage);
+            job.tokenUsage = addTokenUsage(completedBatchesUsage, batchUsage);
+            changed = true;
+          }
+          if (parsed.phase) {
+            if (job.stopRequested !== 'graceful') job.phase = parsed.phase;
+            this.pushLog(job, parsed.phase);
+            changed = true;
+          }
+          if (changed) this.emit(job);
+        }
+      });
+
+      let stderrTail = '';
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        const text = String(chunk).trim();
+        if (!text) return;
+        stderrTail = `${stderrTail}\n${text}`.slice(-1000);
+        const firstLine = text.split('\n')[0]!;
+        if (firstLine && !firstLine.includes('ExperimentalWarning')) {
+          this.pushLog(job, `[stderr] ${firstLine.slice(0, 140)}`);
+          this.emit(job);
+        }
+      });
+
+      child.on('error', (err) => {
+        cleanup();
+        if (job.status === 'running') {
+          job.status = 'failed';
+          job.endedAt = Date.now();
+          job.error = err.message;
+          job.phase = `启动失败：${err.message}`;
+          this.pushLog(job, job.phase);
+          this.emit(job);
+        }
+      });
+
+      child.on('close', (code) => {
+        cleanup();
+        // Force stop or cancel already finalized the job status
+        if (job.status === 'cancelled' || job.status === 'stopped') {
+          job.endedAt ??= Date.now();
+          this.emit(job);
+          return;
+        }
+        if (stdoutBuf.trim()) {
+          const parsed = spec.parseEvent(stdoutBuf);
+          if (parsed.fatalError) fatalError = parsed.fatalError;
+          if (parsed.usage) {
+            batchUsage = applyUsageDelta(batchUsage, parsed.usage);
+            job.tokenUsage = addTokenUsage(completedBatchesUsage, batchUsage);
+          }
+          if (parsed.phase) this.pushLog(job, parsed.phase);
+        }
+        completedBatchesUsage = addTokenUsage(completedBatchesUsage, batchUsage);
+        job.tokenUsage = completedBatchesUsage;
+
+        let batchNewRunIds: string[] = [];
+        try {
+          const batchOutcome = summarizeChanges(
+            this.db,
+            batchRunIdsBefore,
+            jobTopicIdsBefore,
+            prepared.pluginId,
+            prepared.name,
+            provenanceEngine,
+            this.claimedRunIds,
+            job.tokenUsage,
+            opts.topicId,
+          );
+          batchNewRunIds = batchOutcome.runIds;
+          const runSet = new Set(job.runIds);
+          for (const rid of batchOutcome.runIds) runSet.add(rid);
+          job.runIds = [...runSet];
+          job.createdTopicIds = batchOutcome.createdTopicIds;
+          job.summary = buildJobSummary(this.db, job.runIds, job.createdTopicIds, prepared.name);
+        } catch {
+          // DB snapshot summary best-effort
+        }
+
+        if (code !== 0 || fatalError) {
+          job.endedAt = Date.now();
+          job.status = 'failed';
+          const rawErr = fatalError || stderrTail.trim() || `${runner.name} exited with code ${code}`;
+          if (isAuthFailureMessage(rawErr)) {
+            job.error = `${rawErr}（请在终端运行 \`${runner.loginCommand}\` 登录，或切换其他已安装的 CLI 重试）`;
+            job.phase = `认证失败：请运行 ${runner.loginCommand} 后重试`;
+          } else {
+            job.error = rawErr;
+            job.phase = fatalError ? `执行失败：${fatalError.slice(0, 140)}` : `执行失败（退出码 ${code}）`;
+          }
+          this.pushLog(job, job.error);
+          this.emit(job);
+          return;
+        }
+
+        const afterRemaining = opts.pluginId === 'auto-classify' ? countRemaining() : 0;
+        const delta = batchRemainingBefore !== null ? Math.max(0, batchRemainingBefore - afterRemaining) : 0;
+        if (batchRemainingBefore !== null) {
+          job.processedCount += delta;
+          job.remainingCount = afterRemaining;
+        }
+
+        // 1. Graceful stop requested during this batch
+        if (job.stopRequested === 'graceful') {
+          job.status = 'stopped';
+          job.endedAt = Date.now();
+          job.phase = `已完成第 ${batchNum} 批并优雅停止，剩余 ${afterRemaining} 条`;
+          this.pushLog(job, job.phase);
+          this.emit(job);
+          return;
+        }
+
+        // 2. Single-batch mode finishes right here
+        if (mode !== 'continuous') {
+          job.status = 'completed';
+          job.endedAt = Date.now();
+          job.phase = job.summary?.message ?? `已完成「${prepared.name}」`;
+          this.emit(job);
+          return;
+        }
+
+        // 3. Continuous mode: check completion or strong anti-spin circuit breaker
+        if (afterRemaining === 0) {
+          job.status = 'completed';
+          job.endedAt = Date.now();
+          job.phase = job.summary?.message ?? `已完成全部 ${batchNum} 批「${prepared.name}」`;
+          this.pushLog(job, `全部批次已完成（共 ${batchNum} 批，已处理 ${job.processedCount} 条）`);
+          this.emit(job);
+          return;
+        }
+
+        const noRemainingDrop = batchRemainingBefore !== null && afterRemaining >= batchRemainingBefore;
+        const tinyProgress = batchRemainingBefore !== null && delta < minMeaningfulProgress && afterRemaining > 0;
+        const hitBatchCap = batchNum >= maxBatches;
+        if (noRemainingDrop || tinyProgress || hitBatchCap || (batchNewRunIds.length === 0 && batchRemainingBefore === null)) {
+          job.status = 'stopped';
+          job.endedAt = Date.now();
+          if (noRemainingDrop) {
+            job.phase = `第 ${batchNum} 批无新增进展，已自动中止（剩余 ${afterRemaining} 条）`;
+            this.pushLog(job, `防空转熔断：第 ${batchNum} 批剩余数未减少（${batchRemainingBefore} -> ${afterRemaining}），已自动停止`);
+          } else if (tinyProgress) {
+            job.phase = `第 ${batchNum} 批推进过慢（仅处理 ${delta} 条），已自动中止（剩余 ${afterRemaining} 条）`;
+            this.pushLog(job, `防空转熔断：第 ${batchNum} 批仅推进 ${delta} 条（阈值 ${minMeaningfulProgress}），避免逐条空转已自动停止`);
+          } else {
+            job.phase = `已达本轮最大批次上限（${maxBatches} 批），已自动停止（剩余 ${afterRemaining} 条）`;
+            this.pushLog(job, `防空转熔断：已执行 ${batchNum}/${maxBatches} 批，剩余 ${afterRemaining} 条，已自动停止`);
+          }
+          this.emit(job);
+          return;
+        }
+
+        // 4. Advance to next batch!
+        job.batchIndex = batchNum + 1;
+        job.estimatedBatches = Math.min(maxBatches, batchNum + Math.max(1, Math.ceil(afterRemaining / batchSize)));
+        job.phase = `第 ${batchNum} 批已入库，开始第 ${job.batchIndex}/${job.estimatedBatches} 批（剩 ${afterRemaining} 条）…`;
+        this.pushLog(job, `--- 第 ${batchNum} 批完成，开始第 ${job.batchIndex}/${job.estimatedBatches} 批（剩余 ${afterRemaining} 条）---`);
+        this.emit(job);
+        launchBatch(job.batchIndex);
+      });
+
+      if (spawnSpec.stdinText !== null) {
+        child.stdin?.end(`${spawnSpec.stdinText}\n`);
+      } else {
+        child.stdin?.end();
+      }
+    };
+
+    this.emit(job);
+    launchBatch(1);
+    return job;
+  }
+
+  stop(id: string, mode: StopMode = 'graceful'): RunnerJob {
+    const job = this.jobs.get(id);
+    if (!job) throw new InputError(`job not found: ${id}`);
+    if (job.status !== 'running') return job;
+
+    if (mode === 'graceful') {
+      job.stopRequested = 'graceful';
+      job.phase = '本批结束后停止…';
+      this.pushLog(job, '已请求优雅停止：等待当前批次写完入库后结束');
+      this.emit(job);
+      return job;
+    }
+
+    job.stopRequested = 'force';
+    job.status = 'stopped';
+    job.endedAt = Date.now();
+    job.phase =
+      job.batchIndex > 1
+        ? `已强制中断第 ${job.batchIndex} 批，前 ${job.batchIndex - 1} 批成果已保留`
+        : '已强制终止当前任务';
+    this.pushLog(job, job.phase);
+    const proc = this.processes.get(id);
+    if (proc) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // already exited
+      }
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 3000);
+      timer.unref?.();
+      this.killTimers.set(id, timer);
+    }
+    this.emit(job);
+    return job;
+  }
+
+  cancel(id: string): RunnerJob {
+    const job = this.jobs.get(id);
+    if (!job) throw new InputError(`job not found: ${id}`);
+    if (job.status !== 'running') return job;
+    job.stopRequested = 'force';
+    job.status = 'cancelled';
+    job.phase = '已手动取消';
+    job.endedAt = Date.now();
+    this.pushLog(job, '用户取消了任务');
+    const proc = this.processes.get(id);
+    if (proc) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    this.emit(job);
+    return job;
+  }
+
+  undo(id: string): {
+    job: RunnerJob;
+    undoneRuns: number;
+    topicLinks: number;
+    annotations: number;
+    insights: number;
+    topicsRemoved: number;
+  } {
+    const job = this.jobs.get(id);
+    if (!job) throw new InputError(`job not found: ${id}`);
+    if (job.status === 'running') throw new InputError('任务仍在运行，请先取消再撤销');
+    if (job.undone) {
+      return { job, undoneRuns: 0, topicLinks: 0, annotations: 0, insights: 0, topicsRemoved: 0 };
+    }
+
+    let undoneRuns = 0;
+    let topicLinks = 0;
+    let annotations = 0;
+    let insights = 0;
+    for (const runId of [...job.runIds].reverse()) {
+      try {
+        const res = undoRun(this.db, runId);
+        undoneRuns += 1;
+        topicLinks += res.topicLinks;
+        annotations += res.annotations;
+        insights += res.insights;
+      } catch {
+        // run already undone
+      }
+    }
+
+    let topicsRemoved = 0;
+    for (const tid of [...job.createdTopicIds].reverse()) {
+      const row = all<{ source: string; links: number; children: number }>(
+        this.db,
+        `SELECT t.source,
+                (SELECT COUNT(*) FROM topic_links WHERE topic_id = t.id) AS links,
+                (SELECT COUNT(*) FROM topics WHERE parent_id = t.id) AS children
+           FROM topics t WHERE t.id = ?`,
+        tid,
+      )[0];
+      if (row && row.source !== 'user' && Number(row.links) === 0 && Number(row.children) === 0) {
+        this.db.prepare('DELETE FROM topics WHERE id = ?').run(tid);
+        topicsRemoved += 1;
+      }
+    }
+
+    job.undone = true;
+    job.phase = `已撤销本次归类（恢复 ${topicLinks} 条归属、移除 ${topicsRemoved} 个新建事项）`;
+    this.emit(job);
+    return { job, undoneRuns, topicLinks, annotations, insights, topicsRemoved };
+  }
+}

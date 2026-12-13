@@ -1,0 +1,26 @@
+# Dependencies & build artifacts
+node_modules/
+web/node_modules/
+web/dist/
+dist/
+coverage/
+
+# Local SQLite databases, mirrors & user data (never commit!)
+.idid/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite*
+mirrors/
+
+# Temporary files, logs & OS metadata
+.tmp/
+*.log
+*.tgz
+.DS_Store
+Thumbs.db
+
+# Local env overrides
+.env
+.env.*

@@ -1,0 +1,1620 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import type { ChildProcess } from 'node:child_process';
+import { parseConfig, saveConfig } from '../src/config.ts';
+import { installSkills, listPlugins } from '../src/core/plugins.ts';
+import { detectCliRunners, hasEmbeddedAgyEffort, parseAgyModelsOutput } from '../src/core/runner.ts';
+import {
+  countDirtySessions,
+  hasNewTopicChangesForConsolidate,
+  isAutoScheduleDue,
+  isWeeklyConsolidateDue,
+  ServerScheduler,
+} from '../src/core/scheduler.ts';
+import { pendingAutoClassifyIds, unclassifiedSessions } from '../src/core/web.ts';
+import {
+  deleteTopic,
+  getTopicProgress,
+  listTopicsCatalog,
+  mergeTopics,
+  setTopicLinks,
+  undoRun,
+  upsertTopic,
+  writeTopicProgress,
+} from '../src/core/write.ts';
+import { createMcpServer } from '../src/mcp.ts';
+import { ingestSession, INTERNAL_RUN_MARKER } from '../src/ingest.ts';
+import { openDatabase } from '../src/schema.ts';
+import { createHttpServer } from '../src/server.ts';
+import { cleanAntigravityUserInput } from '../src/sources/antigravity.ts';
+import { seed, turn } from './helpers.ts';
+
+function seedSession(db: ReturnType<typeof openDatabase>, nativeId: string, startedAt: number, repoUrl: string): string {
+  return seed(
+    db,
+    nativeId,
+    [
+      turn(`${nativeId}-t1`, 0, 120, {
+        startedAt,
+        endedAt: startedAt + 120_000,
+        inputText: 'Implement feature and verify tests',
+        conclusionText: 'Done.',
+      }),
+    ],
+    { title: `Session ${nativeId}`, cwd: '/work/demo', repoUrl },
+  );
+}
+
+test('config parses and persists runner & schedule strictly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-cfg-test-'));
+  try {
+    const file = join(dir, 'config.json');
+    const saved = saveConfig(file, {
+      hosts: [{ name: 'local', ssh: null, agents: ['codex'], roots: {} }],
+      privacy: [],
+      runner: { cli: 'codex', model: 'gpt-5', effort: 'high' },
+      schedule: { syncEnabled: true, localSyncMinutes: 5, remoteSyncMinutes: 30, autoClassify: 'daily_22' },
+    });
+    assert.equal(saved.runner?.cli, 'codex');
+    assert.equal(saved.runner?.model, 'gpt-5');
+    assert.equal(saved.runner?.effort, 'high');
+    assert.equal(saved.schedule?.autoClassify, 'daily_22');
+    assert.throws(() => parseConfig({ privacy: [], runner: { cli: 'unknown' } }));
+    assert.throws(() => parseConfig({ privacy: [], runner: { cli: 'codex', effort: 123 } }));
+    assert.throws(() => parseConfig({ privacy: [], schedule: { autoClassify: 'every_1m' } }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('installSkills links built-in skills to agents, claude, and codex directories', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-skills-test-'));
+  try {
+    const skillsDir = join(dir, 'repo-skills');
+    const fakeHome = join(dir, 'home');
+    mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+    mkdirSync(join(skillsDir, 'weekly-report'), { recursive: true });
+    writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nbody\n');
+    writeFileSync(join(skillsDir, 'weekly-report', 'SKILL.md'), '---\nname: weekly-report\n---\nbody\n');
+
+    const res = installSkills({ skillsDir, home: fakeHome });
+    assert.equal(res.installed.length, 6);
+    assert.ok(existsSync(join(fakeHome, '.agents', 'skills', 'auto-classify', 'SKILL.md')));
+    assert.ok(existsSync(join(fakeHome, '.claude', 'skills', 'auto-classify', 'SKILL.md')));
+    assert.ok(existsSync(join(fakeHome, '.codex', 'skills', 'weekly-report', 'SKILL.md')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI Runner executes plugin, reports exact DB summary via SSE, and cleanly undoes via undoRun', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-runner-test-'));
+  const dbPath = join(dir, 'idid.db');
+  const configPath = join(dir, 'config.json');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+
+  const db = openDatabase(dbPath);
+  const now = Date.now();
+  const sessionId = seedSession(db, 's1', now - 3600_000, 'https://github.com/demo/app');
+
+  const fakeSpawn = (() => {
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, {
+      stdout,
+      stderr,
+      stdin,
+      kill: () => {
+        proc.emit('close', 143);
+        return true;
+      },
+    });
+    setTimeout(() => {
+      stdout.write(`${JSON.stringify({ type: 'thread.started' })}\n`);
+      stdout.write(
+        `${JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', tool: 'link_topics' } })}\n`,
+      );
+      // Simulate MCP tool writes performed by the spawned CLI agent
+      const created = upsertTopic(db, { name: 'Web 升级', parentId: null, source: 'model' });
+      setTopicLinks(db, {
+        sessions: [{ sessionId, links: [{ topicId: created.id, reason: 'auto' }] }],
+        source: 'model',
+        engine: 'mcp:codex',
+      });
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 30);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath,
+    skillsDir,
+    runnerOptions: {
+      spawnFn: fakeSpawn,
+      detectFn: () => [
+        {
+          id: 'codex',
+          name: 'Codex CLI',
+          installed: true,
+          path: '/usr/bin/codex',
+          status: 'installed',
+          statusNote: '已安装',
+          loginCommand: 'codex login',
+          defaultModel: null,
+          defaultModelLabel: 'CLI 内置默认（不读 user config）',
+          defaultEffort: null,
+          effortSupported: true,
+          allowCustomModel: true,
+        },
+        {
+          id: 'claude',
+          name: 'Claude Code CLI',
+          installed: false,
+          path: null,
+          status: 'not_installed',
+          statusNote: '未安装',
+          loginCommand: 'claude login',
+          defaultModel: null,
+          defaultModelLabel: 'Claude 默认模型',
+          defaultEffort: null,
+          effortSupported: true,
+          allowCustomModel: true,
+        },
+      ],
+    },
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Check unclassified endpoint before run
+    const beforeUnclass = await (await fetch(`${base}/api/unclassified`)).json();
+    assert.equal(beforeUnclass.total, 1);
+
+    // 2. Settings PATCH persists runner & schedule
+    const setRes = await fetch(`${base}/api/config/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        runner: { cli: 'codex', model: 'o4-mini' },
+        schedule: { syncEnabled: true, localSyncMinutes: 5, remoteSyncMinutes: 20, autoClassify: 'every_6h' },
+      }),
+    });
+    assert.equal(setRes.status, 200);
+    const setData = await setRes.json();
+    assert.equal(setData.runner.cli, 'codex');
+    assert.equal(setData.schedule.config.autoClassify, 'every_6h');
+
+    // 3. Execute auto-classify plugin
+    const execRes = await fetch(`${base}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(execRes.status, 202);
+    const { job } = await execRes.json();
+    assert.equal(job.status, 'running');
+
+    // 4. Consume SSE events until completion
+    const sseText = await (await fetch(`${base}/api/jobs/${job.id}/events`)).text();
+    assert.ok(sseText.includes('"status":"completed"'));
+
+    const doneJob = (await (await fetch(`${base}/api/jobs/${job.id}`)).json()).job;
+    assert.equal(doneJob.status, 'completed');
+    assert.equal(doneJob.summary.topicsCreated, 1);
+    assert.equal(doneJob.summary.linksAdded, 1);
+    assert.equal(doneJob.runIds.length, 1);
+
+    const midUnclass = await (await fetch(`${base}/api/unclassified`)).json();
+    assert.equal(midUnclass.total, 0);
+
+    // 5. Undo the job and confirm links + auto-created orphan topic are reverted
+    const undoRes = await fetch(`${base}/api/jobs/${job.id}/undo`, { method: 'POST', body: '{}' });
+    assert.equal(undoRes.status, 200);
+    const undoData = await undoRes.json();
+    assert.equal(undoData.undoneRuns, 1);
+    assert.equal(undoData.topicLinks, 1);
+    assert.equal(undoData.topicsRemoved, 1);
+
+    const afterUnclass = await (await fetch(`${base}/api/unclassified`)).json();
+    assert.equal(afterUnclass.total, 1);
+
+    // 6. Calendar exposes dayHeat, allRepos, and unclassifiedCount
+    const cal = await (await fetch(`${base}/api/calendar?view=month&groupBy=repo`)).json();
+    assert.equal(cal.unclassifiedCount, 1);
+    assert.ok(Array.isArray(cal.dayHeat) && cal.dayHeat.length >= 1);
+    assert.ok(cal.allRepos.includes('https://github.com/demo/app'));
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('scheduler dirty-check gate skips auto-classify with 0 quota when nothing changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-sched-test-'));
+  const dbPath = join(dir, 'idid.db');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+
+  const db = openDatabase(dbPath);
+  try {
+    // Empty DB => dirty count is 0
+    assert.deepEqual(countDirtySessions(db), { unclassified: 0, stale: 0 });
+    assert.equal(isAutoScheduleDue('off', Date.now(), null, 'Asia/Shanghai'), false);
+    assert.equal(isAutoScheduleDue('every_6h', Date.now(), null, 'Asia/Shanghai'), true);
+
+    let started = 0;
+    const fakeJobs = {
+      runningJob: () => undefined,
+      start: () => {
+        started += 1;
+        return { id: 'j1' };
+      },
+    } as unknown as import('../src/core/runner.ts').JobManager;
+
+    const scheduler = new ServerScheduler({
+      db,
+      timezone: 'Asia/Shanghai',
+      getConfig: () => ({
+        hosts: null,
+        privacy: [],
+        schedule: { syncEnabled: false, localSyncMinutes: 5, remoteSyncMinutes: 20, autoClassify: 'every_6h' },
+      }),
+      listPlugins: () => listPlugins({ skillsDir }),
+      runSync: async () => {},
+      isSyncing: () => false,
+      jobs: fakeJobs,
+    });
+
+    await scheduler.tick(Date.now());
+    assert.equal(started, 0);
+    assert.ok(scheduler.status().lastAutoSkippedReason?.includes('0 消耗'));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI Runner marks job failed when stream reports turn.failed even with exit code 0', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-runner-err-'));
+  const dbPath = join(dir, 'idid.db');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+  const db = openDatabase(dbPath);
+
+  const failingSpawn = (() => {
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+    setTimeout(() => {
+      stdout.write(`${JSON.stringify({ type: 'turn.failed', error: { message: 'OAuth token expired' } })}\n`);
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 20);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: {
+      spawnFn: failingSpawn,
+      detectFn: () => [
+        {
+          id: 'codex',
+          name: 'Codex CLI',
+          installed: true,
+          path: '/usr/bin/codex',
+          status: 'installed',
+          statusNote: '已安装',
+          loginCommand: 'codex login',
+          defaultModel: null,
+          defaultModelLabel: 'CLI 内置默认（不读 user config）',
+          defaultEffort: null,
+          effortSupported: true,
+          allowCustomModel: true,
+        },
+      ],
+    },
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const { job } = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, { method: 'POST', body: '{}' })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${job.id}/events`)).text();
+    const finalJob = (await (await fetch(`${base}/api/jobs/${job.id}`)).json()).job;
+    assert.equal(finalJob.status, 'failed');
+    assert.ok(finalJob.error?.includes('OAuth token expired'));
+    assert.ok(finalJob.error?.includes('codex login'), `expected login hint in error, got: ${finalJob.error}`);
+
+    // Runner detection stays strictly binary (installed) and never locks out retries
+    const runnersAfter = await (await fetch(`${base}/api/runners`)).json();
+    assert.equal(runnersAfter.detected[0].status, 'installed');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agy and claude auth detection, stream parsing, and INTERNAL_RUN_MARKER system filtering', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-cli-agy-'));
+  const fakeBin = join(dir, 'bin');
+  const fakeHome = join(dir, 'home');
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+  mkdirSync(join(fakeHome, '.gemini'), { recursive: true });
+
+  // Create executable stubs for codex and agy
+  const makeExe = (name: string) => {
+    const p = join(fakeBin, name);
+    writeFileSync(p, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  };
+  makeExe('codex');
+  makeExe('agy');
+
+  const now = Date.now();
+  // Detection relies solely on binary presence (zero fragile auth-file guessing)
+  const detected = detectCliRunners({ envPath: fakeBin, home: fakeHome });
+  const codex = detected.find((r) => r.id === 'codex');
+  const agy = detected.find((r) => r.id === 'agy');
+  assert.equal(codex?.status, 'installed');
+  assert.equal(agy?.status, 'installed');
+
+  // Installed/ready CLIs are sorted ahead of uninstalled ones
+  const firstUninstalledIdx = detected.findIndex((r) => !r.installed);
+  if (firstUninstalledIdx >= 0) {
+    assert.ok(detected.slice(0, firstUninstalledIdx).every((r) => r.installed));
+  }
+
+  // Config accepts codex & agy
+  assert.equal(parseConfig({ privacy: [], runner: { cli: 'codex' } }).runner?.cli, 'codex');
+  assert.equal(parseConfig({ privacy: [], runner: { cli: 'agy' } }).runner?.cli, 'agy');
+
+  // INTERNAL_RUN_MARKER automatically classifies persisted internal sessions as 'system'
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  try {
+    const internalId = seed(
+      db,
+      'internal-agy-1',
+      [
+        turn('t-int', 0, 60, {
+          startedAt: now - 60_000,
+          endedAt: now,
+          inputText: `${INTERNAL_RUN_MARKER}\n请使用已接入的 idid MCP 工具执行自动归类`,
+        }),
+      ],
+      { agent: 'antigravity', title: 'auto-classify' },
+    );
+    const row = db.prepare('SELECT kind FROM sessions WHERE id = ?').get(internalId) as { kind: string };
+    assert.equal(row.kind, 'system');
+
+    // Verify agy stream-json event handling through HTTP server
+    const skillsDir = join(dir, 'skills');
+    mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+    writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+
+    let capturedArgs: string[] = [];
+    const agySpawn = ((_cmd: string, args: string[]) => {
+      capturedArgs = args;
+      const proc = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const stdin = new PassThrough();
+      Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+      setTimeout(() => {
+        stdout.write(`${JSON.stringify({ event: 'init', conversation_id: 'c1' })}\n`);
+        stdout.write(
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_type: 'tool',
+              state: 'ACTIVE',
+              tool_name: 'call_mcp_tool',
+              tool_info: { parameters: { ServerName: 'idid', ToolName: 'link_topics' } },
+            },
+          })}\n`,
+        );
+        stdout.write(`${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'done' } })}\n`);
+        stdout.end();
+        stderr.end();
+        proc.emit('close', 0);
+      }, 20);
+      return proc;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const { server } = createHttpServer({
+      db,
+      dbPath,
+      configPath: join(dir, 'config.json'),
+      skillsDir,
+      runnerOptions: {
+        spawnFn: agySpawn,
+        detectFn: () => [
+          {
+            id: 'agy',
+            name: 'Antigravity CLI',
+            installed: true,
+            path: join(fakeBin, 'agy'),
+            status: 'installed',
+            statusNote: '已安装',
+            loginCommand: 'agy login',
+            defaultModel: 'Gemini 4 Neon (XHigh)',
+            defaultModelLabel: 'Gemini 4 Neon (XHigh)',
+            defaultEffort: 'xhigh',
+            effortSupported: true,
+            allowCustomModel: true,
+          },
+        ],
+      },
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const { job } = await (
+        await fetch(`${base}/api/plugins/auto-classify/execute`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cli: 'agy' }),
+        })
+      ).json();
+      await (await fetch(`${base}/api/jobs/${job.id}/events`)).text();
+      const finalJob = (await (await fetch(`${base}/api/jobs/${job.id}`)).json()).job;
+      assert.equal(finalJob.status, 'completed');
+      assert.equal(finalJob.cli, 'agy');
+      assert.ok(capturedArgs.includes('-p'));
+      assert.ok(capturedArgs.some((a) => a.includes(INTERNAL_RUN_MARKER)));
+      assert.ok(finalJob.logs.some((l: string) => l.includes('正在保存对话归属')));
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner model discovery, effort passthrough, agy embedded-effort guard, and runs.engine provenance', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-models-test-'));
+  const fakeBin = join(dir, 'bin');
+  const fakeHome = join(dir, 'home');
+  const dbPath = join(dir, 'idid.db');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+  mkdirSync(join(fakeHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+
+  for (const bin of ['codex', 'agy', 'claude']) {
+    writeFileSync(join(fakeBin, bin), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+
+  const now = Date.now();
+  writeFileSync(
+    join(fakeHome, '.codex', 'auth.json'),
+    JSON.stringify({ tokens: { access_token: 'tok' } }),
+  );
+  writeFileSync(
+    join(fakeHome, '.codex', 'config.toml'),
+    'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "max"\n',
+  );
+  writeFileSync(
+    join(fakeHome, '.codex', 'models_cache.json'),
+    JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.2-sol',
+          display_name: 'GPT 6.2 Sol',
+          visibility: 'list',
+          default_reasoning_level: 'high',
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }],
+        },
+        {
+          slug: 'internal-hidden',
+          display_name: 'Hidden',
+          visibility: 'hide',
+          default_reasoning_level: 'low',
+          supported_reasoning_levels: ['low'],
+        },
+      ],
+    }),
+  );
+
+  writeFileSync(
+    join(fakeHome, '.gemini', 'jetski-standalone-oauth-token'),
+    JSON.stringify({ token: { access_token: 'tok', refresh_token: 'ref' } }),
+  );
+  writeFileSync(
+    join(fakeHome, '.gemini', 'antigravity-cli', 'settings.json'),
+    JSON.stringify({ model: 'Gemini 4 Neon (XHigh)' }),
+  );
+
+  writeFileSync(
+    join(fakeHome, '.claude', 'settings.json'),
+    JSON.stringify({ model: 'opus[1m]', effortLevel: 'high' }),
+  );
+
+  const detected = detectCliRunners({ envPath: fakeBin, home: fakeHome });
+  const codexDef = detected.find((r) => r.id === 'codex')!;
+  const agyDef = detected.find((r) => r.id === 'agy')!;
+  const claudeDef = detected.find((r) => r.id === 'claude')!;
+  assert.equal(codexDef.defaultModel, null);
+  assert.ok(codexDef.defaultModelLabel.includes('不读 user config'));
+  assert.equal(agyDef.defaultModel, 'Gemini 4 Neon (XHigh)');
+  assert.equal(agyDef.defaultEffort, 'xhigh');
+  assert.equal(claudeDef.defaultModel, 'opus[1m]');
+  assert.equal(claudeDef.defaultEffort, 'high');
+
+  const parsedAgy = parseAgyModelsOutput(
+    [
+      'Fetching available models...',
+      'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+      'gemini-pro-orchestrator\tGemini Pro Orchestrator',
+    ].join('\n'),
+  );
+  assert.equal(parsedAgy.length, 2);
+  assert.equal(parsedAgy[0]!.effortEmbedded, true);
+  assert.equal(parsedAgy[0]!.defaultEffort, 'xhigh');
+  assert.deepEqual(parsedAgy[0]!.supportedEfforts, []);
+  assert.equal(parsedAgy[1]!.effortEmbedded, false);
+  assert.ok(parsedAgy[1]!.supportedEfforts.includes('high'));
+  assert.equal(hasEmbeddedAgyEffort('Gemini 4 Neon (XHigh)'), true);
+  assert.equal(hasEmbeddedAgyEffort('gemini-pro-orchestrator'), false);
+
+  const db = openDatabase(dbPath);
+  const sessionId = seedSession(db, 'ms1', now - 3600_000, 'https://github.com/demo/app');
+  const spawnCalls: { cmd: string; args: string[] }[] = [];
+
+  const mockSpawn = ((cmd: string, args: string[]) => {
+    spawnCalls.push({ cmd, args });
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+    setTimeout(() => {
+      const topic = upsertTopic(db, { name: `Topic-${spawnCalls.length}`, parentId: null, source: 'model' });
+      setTopicLinks(db, {
+        sessions: [{ sessionId, links: [{ topicId: topic.id, reason: 'test' }] }],
+        source: 'model',
+        engine: 'mcp:external',
+      });
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 15);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: {
+      home: fakeHome,
+      spawnFn: mockSpawn,
+      detectFn: () => detected,
+    },
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const codexModels = await (await fetch(`${base}/api/runners/codex/models`)).json();
+    assert.deepEqual(
+      codexModels.models.map((m: { id: string }) => m.id),
+      ['gpt-6.2-sol'],
+    );
+    assert.deepEqual(codexModels.models[0].supportedEfforts, ['low', 'high', 'max']);
+
+    const claudeModels = await (await fetch(`${base}/api/runners/claude/models`)).json();
+    assert.equal(claudeModels.models[0].id, 'opus[1m]');
+
+    // Execute codex with explicit model + effort
+    const run1 = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', model: 'gpt-6.2-sol', effort: 'high' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${run1.job.id}/events`)).text();
+    const job1 = (await (await fetch(`${base}/api/jobs/${run1.job.id}`)).json()).job;
+    assert.equal(job1.status, 'completed');
+    assert.equal(job1.model, 'gpt-6.2-sol');
+    assert.equal(job1.effort, 'high');
+    assert.ok(spawnCalls[0]!.args.includes('-m'));
+    assert.ok(spawnCalls[0]!.args.includes('gpt-6.2-sol'));
+    assert.ok(spawnCalls[0]!.args.includes('model_reasoning_effort="high"'));
+    const eng1 = db.prepare('SELECT engine FROM runs WHERE id = ?').get(job1.runIds[0]) as { engine: string };
+    assert.equal(eng1.engine, 'cli:codex:gpt-6.2-sol:high');
+
+    // Execute agy with embedded-effort model + conflicting effort => --effort MUST be skipped
+    const run2 = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'agy', model: 'gemini-4-neon-xhigh', effort: 'low' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${run2.job.id}/events`)).text();
+    const job2 = (await (await fetch(`${base}/api/jobs/${run2.job.id}`)).json()).job;
+    assert.equal(job2.status, 'completed');
+    assert.ok(spawnCalls[1]!.args.includes('--model'));
+    assert.ok(spawnCalls[1]!.args.includes('gemini-4-neon-xhigh'));
+    assert.equal(spawnCalls[1]!.args.includes('--effort'), false);
+    const eng2 = db.prepare('SELECT engine FROM runs WHERE id = ?').get(job2.runIds[0]) as { engine: string };
+    assert.equal(eng2.engine, 'cli:agy:gemini-4-neon-xhigh');
+
+    // Execute agy with non-embedded model + effort => --effort MUST be passed
+    const run3 = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'agy', model: 'gemini-pro-orchestrator', effort: 'high' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${run3.job.id}/events`)).text();
+    const job3 = (await (await fetch(`${base}/api/jobs/${run3.job.id}`)).json()).job;
+    assert.equal(job3.status, 'completed');
+    assert.ok(spawnCalls[2]!.args.includes('--effort'));
+    assert.ok(spawnCalls[2]!.args.includes('high'));
+    const eng3 = db.prepare('SELECT engine FROM runs WHERE id = ?').get(job3.runIds[0]) as { engine: string };
+    assert.equal(eng3.engine, 'cli:agy:gemini-pro-orchestrator:high');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('heatmap, overview agentBreakdown/activeHosts, recent runs, self-mirror insight, and hostToggle work end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-v2-api-'));
+  const dbPath = join(dir, 'idid.db');
+  const configPath = join(dir, 'config.json');
+  const db = openDatabase(dbPath);
+  const now = Date.now();
+  const s1 = seed(
+    db,
+    'hm-1',
+    [
+      turn('hm-1-t1', 0, 120, { startedAt: now - 3600_000, endedAt: now - 3480_000 }),
+      turn('hm-1-t2', 1, 120, { startedAt: now - 3300_000, endedAt: now - 3180_000 }),
+    ],
+    { agent: 'claude-code', host: 'laptop', repoUrl: 'https://github.com/demo/one' },
+  );
+  seed(
+    db,
+    'hm-2',
+    [
+      turn('hm-2-t1', 0, 120, { startedAt: now - 1800_000, endedAt: now - 1680_000 }),
+      turn('hm-2-t2', 1, 120, { startedAt: now - 1500_000, endedAt: now - 1380_000 }),
+    ],
+    { agent: 'codex', host: 'dev-box', repoUrl: 'https://github.com/demo/two' },
+  );
+
+  saveConfig(configPath, {
+    hosts: [
+      { name: 'laptop', ssh: null, agents: ['claude-code', 'codex'], roots: {} },
+      { name: 'dev-box', ssh: 'dev-box', agents: ['codex'], roots: {} },
+    ],
+    privacy: [],
+  });
+
+  const { server } = createHttpServer({ db, dbPath, configPath });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Overview exposes activeHosts and agentBreakdown
+    const ov = await (
+      await fetch(`${base}/api/overview?from=${now - 7 * 86_400_000}&to=${now + 60_000}&gap=10&groupBy=topic`)
+    ).json();
+    assert.equal(ov.activeHosts, 2);
+    assert.equal(ov.agentBreakdown.length, 2);
+    assert.equal(
+      ov.agentBreakdown.reduce((acc: number, a: { share: number }) => acc + a.share, 0),
+      100,
+    );
+
+    // 2. Heatmap returns 12 * 7 = 84 days with activeDays >= 1
+    const hm = await (await fetch(`${base}/api/stats/heatmap?weeks=12&gap=10&tz=Asia/Shanghai`)).json();
+    assert.equal(hm.weeks, 12);
+    assert.equal(hm.days.length, 84);
+    assert.ok(hm.activeDays >= 1);
+
+    // 3. self-mirror insight can be created & queried
+    const insRes = await fetch(`${base}/api/insights`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'self-mirror',
+        periodStart: now - 30 * 86_400_000,
+        periodEnd: now,
+        body: '## 思考与习惯观察\n\n### 先看根因\n你喜欢先定位根因。\n\n## 可沉淀为个人规则\n1. 先查证再改代码。',
+        basis: {
+          spans: [{ sessionId: s1, startTurnId: null, endTurnId: null }],
+          stats: { timezone: 'Asia/Shanghai', presenceGapMinutes: 10 },
+        },
+      }),
+    });
+    assert.equal(insRes.status, 201);
+    const listMirror = await (await fetch(`${base}/api/insights?kind=self-mirror`)).json();
+    assert.equal(listMirror.insights.length, 1);
+    assert.equal(listMirror.insights[0].kind, 'self-mirror');
+
+    // 4. Recent runs endpoint returns persisted runs
+    const topic = upsertTopic(db, { name: 'Demo', parentId: null, source: 'model' });
+    setTopicLinks(db, {
+      sessions: [{ sessionId: s1, links: [{ topicId: topic.id, reason: 'r' }] }],
+      source: 'model',
+      engine: 'cli:codex:gpt-5.3-codex',
+    });
+    const runsRes = await (await fetch(`${base}/api/runs?limit=10`)).json();
+    assert.ok(runsRes.runs.length >= 1);
+    assert.equal(runsRes.runs[0].engine, 'cli:codex:gpt-5.3-codex');
+    assert.equal(runsRes.runs[0].topicLinks, 1);
+
+    // 5. hostToggle pauses a host in config.json
+    const togRes = await fetch(`${base}/api/config/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostToggle: { name: 'dev-box', enabled: false } }),
+    });
+    assert.equal(togRes.status, 200);
+    const togData = await togRes.json();
+    const devBox = togData.config.hosts.find((h: { name: string }) => h.name === 'dev-box');
+    assert.equal(devBox.enabled, false);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cleanAntigravityUserInput strips XML wrappers and ingestSession overwrites input_text on re-parse', () => {
+  assert.equal(
+    cleanAntigravityUserInput(
+      '<USER_REQUEST>\n帮我看下今天的报错日志\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nOS: macOS\n</ADDITIONAL_METADATA>',
+    ),
+    '帮我看下今天的报错日志',
+  );
+  assert.equal(
+    cleanAntigravityUserInput('<USER_REQUEST>\n被截断的开头请求'),
+    '被截断的开头请求',
+  );
+  assert.equal(
+    cleanAntigravityUserInput('普通文本\n<ADDITIONAL_METADATA>ignored'),
+    '普通文本',
+  );
+  assert.equal(
+    cleanAntigravityUserInput(`${INTERNAL_RUN_MARKER}\n请整理最近会话`),
+    `${INTERNAL_RUN_MARKER}\n请整理最近会话`,
+  );
+
+  const db = openDatabase(':memory:');
+  try {
+    const now = Date.now();
+    const makeParsed = (inputText: string | null) => ({
+      agent: 'antigravity' as const,
+      nativeId: 'ag-clean-1',
+      kind: 'main' as const,
+      cwd: '/work/demo',
+      repoUrl: null,
+      gitBranch: null,
+      title: null,
+      extra: null,
+      history: ['ag-clean-1:0'],
+      turns: [
+        {
+          nativeId: 'ag-clean-1:0',
+          startedAt: now - 60_000,
+          endedAt: now - 50_000,
+          initiator: 'human' as const,
+          initiatorRaw: 'USER_EXPLICIT',
+          inputText,
+          conclusionText: 'OK',
+          commentaryText: null,
+          status: 'completed' as const,
+          model: null,
+          inputTokens: null,
+          outputTokens: null,
+          cacheReadTokens: null,
+          cacheWriteTokens: null,
+          extra: null,
+          toolCalls: [],
+        },
+      ],
+    });
+    ingestSession(db, {
+      host: 'mac',
+      session: makeParsed('<USER_REQUEST>\n原始带标签\n</USER_REQUEST>'),
+      parentId: null,
+      repoUrl: null,
+      statsOnly: false,
+    });
+    const before = db
+      .prepare('SELECT input_text FROM turns WHERE id = ?')
+      .get('antigravity:ag-clean-1:0') as { input_text: string };
+    assert.equal(before.input_text, '<USER_REQUEST>\n原始带标签\n</USER_REQUEST>');
+
+    ingestSession(db, {
+      host: 'mac',
+      session: makeParsed(cleanAntigravityUserInput('<USER_REQUEST>\n原始带标签\n</USER_REQUEST>')),
+      parentId: null,
+      repoUrl: null,
+      statsOnly: false,
+    });
+    const after = db
+      .prepare('SELECT input_text FROM turns WHERE id = ?')
+      .get('antigravity:ag-clean-1:0') as { input_text: string };
+    assert.equal(after.input_text, '原始带标签');
+  } finally {
+    db.close();
+  }
+});
+
+test('unclassified API unifies stale definition (excludes reviewed skips) and exposes 7d/30d/all counts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-unclass-test-'));
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  const now = Date.now();
+  const DAY = 86_400_000;
+
+  const s1 = seedSession(db, 'u-fresh-1d', now - 1 * DAY, 'https://github.com/demo/app');
+  const s2 = seedSession(db, 'u-skip-2d', now - 2 * DAY, 'https://github.com/demo/app');
+  seedSession(db, 'u-old-15d', now - 15 * DAY, 'https://github.com/demo/app');
+  seedSession(db, 'u-ancient-45d', now - 45 * DAY, 'https://github.com/demo/app');
+
+  // Model reviewed s2 and deliberately skipped it (links: [])
+  setTopicLinks(db, {
+    sessions: [{ sessionId: s2, links: [] }],
+    source: 'model',
+    engine: 'cli:agy:test',
+  });
+
+  const { server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json') });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Default (7d + staleOnly=true): s2 is excluded!
+    const res7 = await (await fetch(`${base}/api/unclassified?limit=50`)).json();
+    assert.equal(res7.total, 1);
+    assert.deepEqual(
+      res7.sessions.map((s: { id: string }) => s.id),
+      [s1],
+    );
+    assert.deepEqual(res7.counts, { days7: 1, days30: 2, all: 3 });
+
+    // Opt-out staleOnly=0 includes s2 again
+    const resRaw = await (await fetch(`${base}/api/unclassified?staleOnly=0&limit=50`)).json();
+    assert.equal(resRaw.total, 2);
+
+    // Adding a brand new turn to s2 changes its fingerprint -> automatically re-enters stale unclassified
+    db.prepare(
+      `INSERT INTO turns (id, session_id, idx, started_at, ended_at, initiator, input_text, conclusion_text, status)
+       VALUES (?, ?, 1, ?, ?, 'human', 'Follow-up turn', 'Sure', 'completed')`,
+    ).run('codex:u-skip-2d-t2', s2, now - 10_000, now - 5_000);
+
+    const resAfterNewTurn = await (await fetch(`${base}/api/unclassified?limit=50`)).json();
+    assert.equal(resAfterNewTurn.total, 2);
+    assert.deepEqual(resAfterNewTurn.counts, { days7: 2, days30: 3, all: 4 });
+
+    // POST /api/sync returns addedSessions field
+    const syncRes = await (
+      await fetch(`${base}/api/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'remote' }),
+      })
+    ).json();
+    assert.equal(syncRes.ok, true);
+    assert.equal(typeof syncRes.addedSessions, 'number');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('continuous multi-batch runner loops to completion, guards against spin, and supports graceful + force stop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-batch-test-'));
+  const dbPath = join(dir, 'idid.db');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(
+    join(skillsDir, 'auto-classify', 'SKILL.md'),
+    `---\nname: 自动归类\ndescription: 归类测试\nreadMode: dialogue\n---\n归类 {{from}} 到 {{to}}\n`,
+  );
+
+  const db = openDatabase(dbPath);
+  const now = Date.now();
+  const detectedStub = [
+    {
+      id: 'codex' as const,
+      name: 'Codex CLI',
+      installed: true,
+      path: '/usr/bin/codex',
+      status: 'installed' as const,
+      statusNote: '已安装',
+      loginCommand: 'codex login',
+      defaultModel: null,
+      defaultModelLabel: '默认',
+      defaultEffort: null,
+      effortSupported: true,
+      allowCustomModel: true,
+    },
+  ];
+
+  // Mode controls mock behavior across sub-cases
+  let mockBehavior: 'classify-two' | 'noop' | 'graceful-slow' | 'force-on-second' = 'classify-two';
+  let spawnCount = 0;
+  const killedSignals: string[] = [];
+  let secondBatchStarted!: () => void;
+  let secondBatchReady = new Promise<void>((r) => {
+    secondBatchStarted = r;
+  });
+
+  const classifyNext = (limit: number) => {
+    const stale = db
+      .prepare(
+        `SELECT s.id FROM sessions s
+          WHERE s.kind = 'main'
+            AND NOT EXISTS (SELECT 1 FROM topic_links tl WHERE tl.session_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.analyzer = 'topics')
+          ORDER BY s.id ASC LIMIT ?`,
+      )
+      .all(limit) as { id: string }[];
+    if (stale.length === 0) return;
+    const topic = upsertTopic(db, { name: 'BatchTopic', parentId: null, source: 'model' });
+    setTopicLinks(db, {
+      sessions: stale.map((r) => ({ sessionId: r.id, links: [{ topicId: topic.id, reason: 'batch' }] })),
+      source: 'model',
+      engine: 'mcp:external',
+    });
+  };
+
+  const mockSpawn = (() => {
+    spawnCount += 1;
+    const callNum = spawnCount;
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    let closed = false;
+    const finish = (code: number | null) => {
+      if (closed) return;
+      closed = true;
+      stdout.end();
+      stderr.end();
+      proc.emit('close', code);
+    };
+    Object.assign(proc, {
+      stdout,
+      stderr,
+      stdin,
+      kill: (sig?: string) => {
+        killedSignals.push(String(sig ?? 'SIGTERM'));
+        setTimeout(() => finish(null), 5);
+        return true;
+      },
+    });
+
+    if (mockBehavior === 'classify-two') {
+      setTimeout(() => {
+        classifyNext(2);
+        finish(0);
+      }, 10);
+    } else if (mockBehavior === 'noop') {
+      setTimeout(() => finish(0), 10);
+    } else if (mockBehavior === 'graceful-slow') {
+      setTimeout(() => {
+        classifyNext(2);
+        finish(0);
+      }, 60);
+    } else if (mockBehavior === 'force-on-second') {
+      if (callNum === 1) {
+        setTimeout(() => {
+          classifyNext(2);
+          finish(0);
+        }, 10);
+      } else {
+        setTimeout(() => secondBatchStarted(), 10);
+        // Stay alive until killed by force stop
+      }
+    }
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: { spawnFn: mockSpawn, detectFn: () => detectedStub },
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Case A: 5 sessions, batchSize=2 -> 3 consecutive batches -> completed
+    for (let i = 1; i <= 5; i += 1) {
+      seedSession(db, `ba-${i}`, now - i * 3600_000, 'https://github.com/demo/app');
+    }
+    mockBehavior = 'classify-two';
+    spawnCount = 0;
+    const runA = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${runA.job.id}/events`)).text();
+    const jobA = (await (await fetch(`${base}/api/jobs/${runA.job.id}`)).json()).job;
+    assert.equal(spawnCount, 3);
+    assert.equal(jobA.status, 'completed');
+    assert.equal(jobA.batchIndex, 3);
+    assert.equal(jobA.processedCount, 5);
+    assert.equal(jobA.remainingCount, 0);
+    assert.equal(jobA.runIds.length, 5);
+
+    // Case B: Anti-spin hard guard stops after 1 noop batch
+    for (let i = 1; i <= 3; i += 1) {
+      seedSession(db, `bb-${i}`, now - i * 3600_000, 'https://github.com/demo/app');
+    }
+    mockBehavior = 'noop';
+    spawnCount = 0;
+    const runB = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${runB.job.id}/events`)).text();
+    const jobB = (await (await fetch(`${base}/api/jobs/${runB.job.id}`)).json()).job;
+    assert.equal(spawnCount, 1);
+    assert.equal(jobB.status, 'stopped');
+    assert.ok(jobB.phase.includes('无新增进展'));
+    assert.equal(jobB.remainingCount, 3);
+
+    // Case C: Graceful stop completes batch 1 cleanly then stops before batch 2
+    mockBehavior = 'graceful-slow';
+    spawnCount = 0;
+    const runC = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+      })
+    ).json();
+    const stopGraceful = await (
+      await fetch(`${base}/api/jobs/${runC.job.id}/stop?mode=graceful`, { method: 'POST', body: '{}' })
+    ).json();
+    assert.equal(stopGraceful.job.status, 'running');
+    assert.equal(stopGraceful.job.stopRequested, 'graceful');
+    await (await fetch(`${base}/api/jobs/${runC.job.id}/events`)).text();
+    const jobC = (await (await fetch(`${base}/api/jobs/${runC.job.id}`)).json()).job;
+    assert.equal(spawnCount, 1);
+    assert.equal(jobC.status, 'stopped');
+    assert.equal(jobC.runIds.length, 2);
+    assert.equal(jobC.remainingCount, 1);
+
+    // Case D: Force stop during batch 2 kills child immediately & preserves batch 1 results + undo works
+    for (let i = 1; i <= 4; i += 1) {
+      seedSession(db, `bd-${i}`, now - i * 3600_000, 'https://github.com/demo/app');
+    }
+    mockBehavior = 'force-on-second';
+    spawnCount = 0;
+    killedSignals.length = 0;
+    secondBatchReady = new Promise<void>((r) => {
+      secondBatchStarted = r;
+    });
+    const runD = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+      })
+    ).json();
+    await secondBatchReady;
+    const stopForce = await (
+      await fetch(`${base}/api/jobs/${runD.job.id}/stop?mode=force`, { method: 'POST', body: '{}' })
+    ).json();
+    assert.equal(stopForce.job.status, 'stopped');
+    assert.equal(stopForce.job.stopRequested, 'force');
+    assert.ok(killedSignals.includes('SIGTERM'));
+    assert.equal(stopForce.job.runIds.length, 2);
+
+    // Undo on stopped job cleanly rolls back batch 1
+    const undoRes = await (
+      await fetch(`${base}/api/jobs/${runD.job.id}/undo`, { method: 'POST', body: '{}' })
+    ).json();
+    assert.equal(undoRes.undoneRuns, 2);
+    assert.equal(undoRes.topicLinks, 2);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/sessions/:id includes agent/host/kind metadata and SPA fallback serves index.html on client routes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-spa-session-'));
+  const dbPath = join(dir, 'idid.db');
+  const staticDir = join(dir, 'dist');
+  mkdirSync(join(staticDir, 'assets'), { recursive: true });
+  writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html><body>IDID_SPA</body></html>');
+  writeFileSync(join(staticDir, 'assets', 'app.js'), 'console.log("ok");');
+
+  const db = openDatabase(dbPath);
+  const sid = seedSession(db, 'meta-1', Date.now() - 10_000, 'https://github.com/demo/app');
+  const { server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json'), staticDir });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const sessRes = await fetch(`${base}/api/sessions/${encodeURIComponent(sid)}?mode=dialogue`);
+    assert.equal(sessRes.status, 200);
+    const sessJson = await sessRes.json();
+    assert.equal(sessJson.session.id, sid);
+    assert.equal(sessJson.session.agent, 'claude-code');
+    assert.equal(typeof sessJson.session.host, 'string');
+    assert.ok(sessJson.session.host.length > 0);
+    assert.equal(sessJson.session.kind, 'main');
+
+    for (const path of ['/today', '/review?tab=week&date=2026-12-12', '/me', '/topics/abc-123', '/topics/v1.0']) {
+      const r = await fetch(`${base}${path}`);
+      assert.equal(r.status, 200, `SPA fallback should return 200 for ${path}`);
+      assert.ok((await r.text()).includes('IDID_SPA'));
+    }
+
+    const assetOk = await fetch(`${base}/assets/app.js`);
+    assert.equal(assetOk.status, 200);
+    const assetMissing = await fetch(`${base}/assets/missing.js`);
+    assert.equal(assetMissing.status, 404);
+    const apiMissing = await fetch(`${base}/api/does-not-exist`);
+    assert.equal(apiMissing.status, 404);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mergeTopics, deleteTopic, <=3 depth guard, topic-progress archive + undo, today-pulse, MCP tools, and weeklyConsolidate', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-up3-test-'));
+  const dbPath = join(dir, 'idid.db');
+  const configPath = join(dir, 'config.json');
+  const db = openDatabase(dbPath);
+  const now = Date.now();
+  const localMidnight = new Date(now);
+  localMidnight.setHours(0, 5, 0, 0);
+  const s1Ts = Math.max(localMidnight.getTime(), now - 2 * 3600_000);
+  const s2Ts = Math.max(localMidnight.getTime() + 60_000, now - 1 * 3600_000);
+
+  const s1 = seedSession(db, 'up3-s1', s1Ts, 'https://github.com/demo/app');
+  const s2 = seedSession(db, 'up3-s2', s2Ts, 'https://github.com/demo/app');
+
+  const l1 = upsertTopic(db, { name: '工作领域', source: 'user' });
+  const l2a = upsertTopic(db, { name: '告警治理', parentId: l1.id, source: 'model' });
+  const l2b = upsertTopic(db, { name: '告警排查', parentId: l1.id, source: 'model' });
+  const l3 = upsertTopic(db, { name: '规则调优', parentId: l2a.id, source: 'model' });
+
+  // 1. Depth <= 3 guard
+  assert.throws(
+    () => upsertTopic(db, { name: '第四级非法', parentId: l3.id, source: 'user' }),
+    /at most 3 levels/,
+  );
+
+  // Link s1 to BOTH l2a (model) and l2b (user), and s2 to l2b (model)
+  setTopicLinks(db, {
+    sessions: [{ sessionId: s1, links: [{ topicId: l2a.id, reason: 'auto' }] }],
+    source: 'model',
+    engine: 'cli:test',
+  });
+  // Add a user link on l2b for s1 and a model link on l2b for s2
+  db.prepare(
+    `INSERT INTO topic_links (id, topic_id, session_id, start_turn_id, end_turn_id, reason, source, run_id, created_at)
+     VALUES (?, ?, ?, NULL, NULL, 'user pick', 'user', NULL, ?)`,
+  ).run('ul-s1-l2b', l2b.id, s1, now);
+  setTopicLinks(db, {
+    sessions: [{ sessionId: s2, links: [{ topicId: l2b.id, reason: 's2 auto' }] }],
+    source: 'model',
+    engine: 'cli:test',
+  });
+
+  // Cycle check: cannot merge parent l1 into child l2a
+  assert.throws(
+    () => mergeTopics(db, { sourceTopicId: l1.id, targetTopicId: l2a.id, source: 'user', engine: 'web' }),
+    /subtopics/,
+  );
+  // Protect user-owned topic from automatic model merge
+  assert.throws(
+    () => mergeTopics(db, { sourceTopicId: l1.id, targetTopicId: l2b.id, source: 'model', engine: 'mcp:test' }),
+    /set by the user/,
+  );
+
+  // Merge duplicate l2b into l2a: s1 deduplicated & upgraded to user, s2 migrated, l2b removed
+  const merged = mergeTopics(db, {
+    sourceTopicId: l2b.id,
+    targetTopicId: l2a.id,
+    source: 'model',
+    engine: 'mcp:test',
+  });
+  assert.equal(merged.deduplicatedLinks, 1);
+  assert.equal(merged.movedLinks, 1);
+  assert.ok(merged.runId);
+  const s1Link = db
+    .prepare('SELECT topic_id, source FROM topic_links WHERE session_id = ?')
+    .all(s1) as { topic_id: string; source: string }[];
+  assert.equal(s1Link.length, 1);
+  assert.equal(s1Link[0]!.topic_id, l2a.id);
+  assert.equal(s1Link[0]!.source, 'user');
+
+  // 2. Topic progress archive: model write -> readable -> undoRun removes it -> user write blocks model override
+  const wp1 = writeTopicProgress(db, {
+    topicId: l2a.id,
+    summary: '告警降噪已完成第一阶段，噪音下降 60%。',
+    nextStep: '下周清理剩余旧规则。',
+    milestones: [{ date: '2026-12-12', title: '完成降噪', detail: '合并重复策略', sessionId: s1 }],
+    source: 'model',
+    engine: 'cli:test',
+  });
+  assert.ok(wp1.id && wp1.runId);
+  const readProg1 = getTopicProgress(db, l2a.id);
+  assert.equal(readProg1?.summary, '告警降噪已完成第一阶段，噪音下降 60%。');
+  assert.equal(readProg1?.nextStep, '下周清理剩余旧规则。');
+  assert.equal(readProg1?.milestones.length, 1);
+
+  const undone = undoRun(db, wp1.runId!);
+  assert.equal(undone.insights, 1);
+  assert.equal(getTopicProgress(db, l2a.id), null);
+
+  // Catalog includes recent session titles
+  const catalog = listTopicsCatalog(db);
+  assert.ok(catalog.some((c) => c.id === l2a.id && c.recentSessions.length >= 2));
+
+  // 3. HTTP routes: PATCH stalled, PUT progress, GET topicDetail, GET today-pulse, POST merge, DELETE topic, weeklyConsolidate
+  const { server } = createHttpServer({ db, dbPath, configPath });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const patchRes = await fetch(`${base}/api/topics/${l2a.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'stalled', name: '告警专项治理' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.topic.status, 'stalled');
+    assert.equal(patched.topic.name, '告警专项治理');
+
+    const putProg = await fetch(`${base}/api/topics/${l2a.id}/progress`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        summary: '人工确认：核心告警策略已稳定。',
+        nextStep: '验证线上灰度观察 3 天',
+        milestones: [{ date: '2026-12-12', title: '线上灰度', detail: '已发布', sessionId: s2 }],
+      }),
+    });
+    assert.equal(putProg.status, 200);
+    // Automatic model write must not overwrite user-authored progress
+    const blockedModelProg = writeTopicProgress(db, {
+      topicId: l2a.id,
+      summary: '模型试图覆盖',
+      source: 'model',
+      engine: 'mcp:test',
+    });
+    assert.ok(blockedModelProg.skipped);
+
+    const det = await (await fetch(`${base}/api/topics/${l2a.id}`)).json();
+    assert.equal(det.progress.summary, '人工确认：核心告警策略已稳定。');
+    assert.equal(det.progress.nextStep, '验证线上灰度观察 3 天');
+
+    const pulseRes = await (await fetch(`${base}/api/today-pulse?gap=10&tz=Asia/Shanghai`)).json();
+    assert.equal(pulseRes.hours.length, 24);
+    assert.ok(pulseRes.todaySessions >= 2);
+    assert.equal(pulseRes.topicProgress[l2a.id].nextStep, '验证线上灰度观察 3 天');
+
+    // Non-empty delete fails without force, succeeds with force=1 and promotes children
+    const delFail = await fetch(`${base}/api/topics/${l2a.id}?force=0`, { method: 'DELETE', body: '{}' });
+    assert.equal(delFail.status, 400);
+    const delOk = await fetch(`${base}/api/topics/${l2a.id}?force=1`, { method: 'DELETE', body: '{}' });
+    assert.equal(delOk.status, 200);
+    const delJson = await delOk.json();
+    assert.equal(delJson.reparentedChildren, 1);
+
+    // MCP server exposes merge_topics, delete_topic, write_topic_progress, get_topic_detail
+    const mcp = createMcpServer(db, { timezone: 'Asia/Shanghai' });
+    mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'test' } } });
+    const listTools = mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) as {
+      result: { tools: { name: string }[] };
+    };
+    const toolNames = new Set(listTools.result.tools.map((t) => t.name));
+    assert.ok(toolNames.has('merge_topics'));
+    assert.ok(toolNames.has('delete_topic'));
+    assert.ok(toolNames.has('write_topic_progress'));
+    assert.ok(toolNames.has('get_topic_detail'));
+
+    // Weekly consolidate setting persistence & due check (Sunday 20:00 Asia/Shanghai)
+    const setSched = await fetch(`${base}/api/config/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schedule: { weeklyConsolidate: true } }),
+    });
+    assert.equal(setSched.status, 200);
+    const setSchedJson = await setSched.json();
+    assert.equal(setSchedJson.schedule.config.weeklyConsolidate, true);
+
+    const sun20 = Date.parse('2026-12-13T12:30:00Z'); // Sunday 20:30 Asia/Shanghai
+    assert.equal(isWeeklyConsolidateDue(true, sun20, null, 'Asia/Shanghai'), true);
+    assert.equal(isWeeklyConsolidateDue(true, sun20, sun20 - 60_000, 'Asia/Shanghai'), false);
+    assert.equal(isWeeklyConsolidateDue(false, sun20, null, 'Asia/Shanghai'), false);
+    assert.equal(typeof hasNewTopicChangesForConsolidate(db), 'boolean');
+
+    // Empty delete helper works directly
+    const emptyT = upsertTopic(db, { name: '空测试事项', source: 'model' });
+    const directDel = deleteTopic(db, { id: emptyT.id, source: 'model' });
+    assert.equal(directDel.id, emptyT.id);
+
+    // MCP upsert_topic allows model to transition concrete topic active -> done -> stalled -> active,
+    // while strictly refusing to overwrite a user-owned topic's status.
+    const modelTask = upsertTopic(db, { name: '一次性修复任务', source: 'model' });
+    const doneCall = mcp.handle({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'upsert_topic', arguments: { id: modelTask.id, status: 'done' } },
+    }) as { result: { isError: boolean; content: { text: string }[] } };
+    assert.equal(doneCall.result.isError, false);
+    assert.equal(JSON.parse(doneCall.result.content[0]!.text).status, 'done');
+
+    const userTask = upsertTopic(db, { name: '用户锁定事项', source: 'user' });
+    const blockedDone = mcp.handle({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'upsert_topic', arguments: { id: userTask.id, status: 'done' } },
+    }) as { result: { isError: boolean; content: { text: string }[] } };
+    assert.equal(blockedDone.result.isError, true);
+    assert.ok(blockedDone.result.content[0]!.text.includes('user'));
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('auto-classify continuous hardening: skipped links:[] marks reviewed, snapshot isolates concurrent sync, and strong circuit breaker stops 1-item/progress-only spin loops', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-spin-guard-'));
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+
+  const now = Date.now();
+  // 1. Verify link_topics(sessionId, []) marks BOTH completed AND open-ended sessions as reviewed
+  const sSkippedDone = seedSession(db, 'skip-done', now - 20_000, 'https://github.com/demo/app');
+  const sSkippedOpen = seed(db, 'skip-open', [
+    turn('skip-open-t1', 100, null, { status: 'open', conclusionText: null }),
+  ]);
+  assert.ok(pendingAutoClassifyIds(db).includes(sSkippedDone));
+  assert.ok(pendingAutoClassifyIds(db).includes(sSkippedOpen));
+  setTopicLinks(db, {
+    sessions: [
+      { sessionId: sSkippedDone, links: [] },
+      { sessionId: sSkippedOpen, links: [] },
+    ],
+    source: 'model',
+    engine: 'mcp:external',
+  });
+  assert.equal(pendingAutoClassifyIds(db).includes(sSkippedDone), false, 'completed skipped session must not be re-fetched');
+  assert.equal(pendingAutoClassifyIds(db).includes(sSkippedOpen), false, 'open skipped session reviewed after lastActiveAt must not spin');
+  assert.equal(unclassifiedSessions(db, { staleOnly: true }).total, 0);
+
+  // 2. Test locked target snapshot against concurrent sync + circuit breaker against progress-only & 1-item/batch spin
+  const detectedStub = [
+    {
+      id: 'codex' as const,
+      name: 'Codex CLI',
+      installed: true,
+      path: '/usr/bin/codex',
+      status: 'installed' as const,
+      statusNote: '已安装',
+      loginCommand: 'codex login',
+      defaultModel: 'gpt-5.3-codex',
+      defaultModelLabel: 'gpt-5.3-codex',
+      defaultEffort: 'medium',
+      effortSupported: true,
+      allowCustomModel: true,
+    },
+  ];
+
+  let spawnCount = 0;
+  let scenario: 'concurrent-sync' | 'progress-only-spin' | 'one-item-spin' = 'concurrent-sync';
+  const existingTopic = upsertTopic(db, { name: 'SpinGuardTopic', parentId: null, source: 'model' });
+
+  const mockSpawn = (() => {
+    spawnCount += 1;
+    const callIdx = spawnCount;
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+
+    setTimeout(() => {
+      if (scenario === 'concurrent-sync') {
+        // Mid-run, a concurrent background sync inserts 5 brand-new sessions!
+        if (callIdx === 1) {
+          for (let k = 1; k <= 5; k += 1) {
+            seedSession(db, `concurrent-new-${k}`, now - k * 1000, 'https://github.com/demo/app');
+          }
+        }
+        // Classify ONLY the initial snapshot sessions (snap-1..snap-4)
+        const pendingSnap = db
+          .prepare(
+            `SELECT s.id FROM sessions s
+              WHERE s.id LIKE 'claude-code:snap-%'
+                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.analyzer = 'topics')
+              ORDER BY s.id ASC LIMIT 2`,
+          )
+          .all() as { id: string }[];
+        if (pendingSnap.length > 0) {
+          setTopicLinks(db, {
+            sessions: pendingSnap.map((r) => ({ sessionId: r.id, links: [{ topicId: existingTopic.id }] })),
+            source: 'model',
+            engine: 'mcp:external',
+          });
+        }
+      } else if (scenario === 'progress-only-spin') {
+        // Writes a run row (topic-progress) WITHOUT shrinking remaining sessions -> old `&&` guard missed this!
+        writeTopicProgress(db, {
+          topicId: existingTopic.id,
+          summary: `Batch ${callIdx} progress rewrite`,
+          nextStep: null,
+          milestones: [],
+          source: 'model',
+          engine: 'mcp:external',
+          timezone: 'UTC',
+        });
+      } else if (scenario === 'one-item-spin') {
+        // With default batchSize=45, classifying only 1 session out of 10 must trip the tiny-progress breaker immediately!
+        const one = db
+          .prepare(
+            `SELECT s.id FROM sessions s
+              WHERE s.id LIKE 'claude-code:tiny-%'
+                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.analyzer = 'topics')
+              ORDER BY s.id ASC LIMIT 1`,
+          )
+          .all() as { id: string }[];
+        if (one.length > 0) {
+          setTopicLinks(db, {
+            sessions: [{ sessionId: one[0]!.id, links: [{ topicId: existingTopic.id }] }],
+            source: 'model',
+            engine: 'mcp:external',
+          });
+        }
+      }
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 10);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: { spawnFn: mockSpawn, detectFn: () => detectedStub },
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  try {
+    // Scenario A: Snapshot lock ignores concurrent new sessions inserted during batch 1
+    for (let i = 1; i <= 4; i += 1) {
+      seedSession(db, `snap-${i}`, now - (100 + i) * 1000, 'https://github.com/demo/app');
+    }
+    scenario = 'concurrent-sync';
+    spawnCount = 0;
+    const resA = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${resA.job.id}/events`)).text();
+    const jobA = (await (await fetch(`${base}/api/jobs/${resA.job.id}`)).json()).job;
+    assert.equal(spawnCount, 2, 'Snapshot lock must finish after 2 batches of original 4 sessions, ignoring 5 concurrent arrivals');
+    assert.equal(jobA.status, 'completed');
+    assert.equal(jobA.remainingCount, 0);
+    assert.equal(jobA.processedCount, 4);
+
+    // Scenario B: Batch writes a non-empty run (topic-progress) while remaining count stays flat -> stops after 1 batch!
+    scenario = 'progress-only-spin';
+    spawnCount = 0;
+    const resB = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 45 }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${resB.job.id}/events`)).text();
+    const jobB = (await (await fetch(`${base}/api/jobs/${resB.job.id}`)).json()).job;
+    assert.equal(spawnCount, 1, 'Progress-only batch with zero drop in remaining must trip breaker immediately');
+    assert.equal(jobB.status, 'stopped');
+    assert.ok(jobB.phase.includes('无新增进展'));
+
+    // Scenario C: Batch processes only 1 item out of many with default batchSize=45 -> trips tiny-progress breaker immediately!
+    for (let i = 1; i <= 6; i += 1) {
+      seedSession(db, `tiny-${i}`, now - (200 + i) * 1000, 'https://github.com/demo/app');
+    }
+    scenario = 'one-item-spin';
+    spawnCount = 0;
+    const resC = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', mode: 'continuous' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${resC.job.id}/events`)).text();
+    const jobC = (await (await fetch(`${base}/api/jobs/${resC.job.id}`)).json()).job;
+    assert.equal(jobC.batchSize, 45, 'Default batchSize should be 45');
+    assert.equal(spawnCount, 1, '1-item/batch spin loop must be stopped after batch 1');
+    assert.equal(jobC.status, 'stopped');
+    assert.ok(jobC.phase.includes('推进过慢'), `Expected slow-progress stop message, got: ${jobC.phase}`);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
