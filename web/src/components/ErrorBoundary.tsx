@@ -169,7 +169,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               type="button"
               className="mac-btn-primary"
               onClick={() => {
-                window.location.href = '/today';
+                window.location.href = import.meta.env.VITE_STATIC_DEMO === '1' ? '#/today' : '/today';
               }}
             >
               {bi('返回首页', 'Back to Today')}

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://useidid.github.io/idid/">在线试玩</a>
 </p>
 
 <p align="center">
@@ -50,6 +50,8 @@
 ![idid 浅色与深色专注画像卡](docs/assets/zh/preview-share-cards.png)
 
 ## 60 秒上手
+
+不想安装只想先点点看？直接打开 **[在线试玩 Demo](https://useidid.github.io/idid/)**，浏览器里就能零安装体验完整界面。
 
 环境要求：**Node.js `>= 22.16`**（直接使用内置 `node:sqlite`、`node:test` 与原生 TypeScript 支持，无需编译任何原生 C++ 依赖）。目前支持 **macOS 与 Linux**（Windows 推荐先用 WSL2，原生支持适配中）。
 

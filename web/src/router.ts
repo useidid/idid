@@ -2,6 +2,8 @@ import { formatLocalDate } from './api.ts';
 import type { ReviewTab } from './components/ReviewPage.tsx';
 import type { SpaceRoute } from './components/Sidebar.tsx';
 
+export const IS_STATIC_DEMO = import.meta.env.VITE_STATIC_DEMO === '1';
+
 export interface UrlState {
   route: SpaceRoute;
   topicId: string | null;
@@ -147,4 +149,27 @@ export function buildUrl(state: UrlState): string {
 
   const qStr = qs.toString();
   return qStr ? `${path}?${qStr}` : path;
+}
+
+export function readLocationState(fallbackNow = Date.now()): UrlState {
+  if (IS_STATIC_DEMO) {
+    const rawHash = window.location.hash.replace(/^#/, '');
+    if (!rawHash || !rawHash.startsWith('/')) {
+      return parseLocation('/today', '', fallbackNow);
+    }
+    const qIdx = rawHash.indexOf('?');
+    const pathname = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+    const search = qIdx >= 0 ? rawHash.slice(qIdx) : '';
+    return parseLocation(pathname, search, fallbackNow);
+  }
+  return parseLocation(window.location.pathname, window.location.search, fallbackNow);
+}
+
+export function formatBrowserUrl(state: UrlState): string {
+  const rel = buildUrl(state);
+  return IS_STATIC_DEMO ? `#${rel}` : rel;
+}
+
+export function currentBrowserUrl(): string {
+  return IS_STATIC_DEMO ? window.location.hash || '' : `${window.location.pathname}${window.location.search}`;
 }

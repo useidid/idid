@@ -156,6 +156,12 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    }
+  }, [lang]);
+
   const value = useMemo<I18nValue>(() => {
     const isEn = lang === 'en';
     const bi = (zh: string, en: string) => (isEn ? en : zh);

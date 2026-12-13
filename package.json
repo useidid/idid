@@ -45,6 +45,7 @@
     "typecheck": "tsc --noEmit && npm --prefix web run typecheck",
     "build:server": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(fs => { fs.chmodSync('dist/cli.js', 0o755); if (fs.existsSync('bin/idid.mjs')) fs.chmodSync('bin/idid.mjs', 0o755); })\"",
     "build:web": "npm --prefix web run build",
+    "build:pages": "node scripts/build-static-demo.mjs",
     "build": "npm run build:server && npm run build:web",
     "prepublishOnly": "npm run build && npm run check:privacy && npm run check:ui && npm test",
     "check:privacy": "node scripts/check-privacy.mjs",

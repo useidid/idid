@@ -1,7 +1,11 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const base = process.env.VITE_BASE_PATH || '/';
+const outDir = process.env.VITE_OUT_DIR || 'dist';
+
 export default defineConfig({
+  base,
   plugins: [react()],
   server: {
     host: '127.0.0.1',
@@ -11,7 +15,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: 'dist',
+    outDir,
     emptyOutDir: true,
   },
 });

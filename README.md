@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://useidid.github.io/idid/">Online Demo</a>
 </p>
 
 <p align="center">
@@ -50,6 +50,8 @@ Export clean focus cards for any day, week, or month directly from your local st
 ![idid Light and Dark Focus Share Cards](docs/assets/preview-share-cards.png)
 
 ## Quick Start
+
+Want to look around first with zero install? Open the **[Live Online Demo](https://useidid.github.io/idid/)** directly in your browser.
 
 Requires **Node.js `>= 22.16`** (uses built-in `node:sqlite`, `node:test`, and native TypeScript support — zero native build toolchains). Supports **macOS and Linux** (Windows works via WSL2; native Windows support in progress).
 

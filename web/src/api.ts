@@ -1,3 +1,13 @@
+declare global {
+  interface ImportMetaEnv {
+    readonly VITE_STATIC_DEMO?: string;
+    BASE_URL: string;
+  }
+  interface ImportMeta {
+    readonly env: ImportMetaEnv;
+  }
+}
+
 export type Agent = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'dsh' | 'pi' | string;
 export type TopicStatus = 'active' | 'done' | 'stalled' | 'archived';
 export type Source = 'rule' | 'model' | 'user';
@@ -616,6 +626,10 @@ function currentUiLang(): 'zh' | 'en' {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  if (import.meta.env.VITE_STATIC_DEMO === '1') {
+    const { staticDemoRequest } = await import('./static-demo.ts');
+    return staticDemoRequest<T>(url, init, currentUiLang());
+  }
   const res = await fetch(url, {
     ...init,
     headers: {

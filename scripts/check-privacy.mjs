@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', '.tmp', 'coverage', 'mirrors']);
+const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-pages', '.git', '.tmp', 'coverage', 'mirrors']);
 const TEXT_EXTS = new Set([
   '.ts',
   '.tsx',

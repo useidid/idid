@@ -32,7 +32,7 @@ import type { SpaceRoute } from './components/Sidebar.tsx';
 import { TodayPage } from './components/TodayPage.tsx';
 import { TopicDetailPage } from './components/TopicDetailPage.tsx';
 import { useI18n } from './i18n.ts';
-import { buildUrl, parseLocation } from './router.ts';
+import { IS_STATIC_DEMO, currentBrowserUrl, formatBrowserUrl, readLocationState } from './router.ts';
 import type { UrlState } from './router.ts';
 
 const THEME_KEY = 'idid_theme_v1';
@@ -71,7 +71,7 @@ export function App() {
   const { lang, bi } = useI18n();
   const initialUrlRef = useRef<UrlState | null>(null);
   if (initialUrlRef.current === null) {
-    initialUrlRef.current = parseLocation(window.location.pathname, window.location.search);
+    initialUrlRef.current = readLocationState();
   }
   const init = initialUrlRef.current;
 
@@ -172,8 +172,8 @@ export function App() {
       navRef.current = next;
       applyUrlState(next);
 
-      const targetUrl = buildUrl(next);
-      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      const targetUrl = formatBrowserUrl(next);
+      const currentUrl = currentBrowserUrl();
       if (targetUrl !== currentUrl) {
         const histState = opts.modal ? { ididModal: opts.modal } : { ididNav: true };
         if (opts.replace) {
@@ -207,13 +207,17 @@ export function App() {
     }
   }, [navigate]);
 
-  // Normalize bare "/" to "/today" on initial mount and sync on browser Back / Forward
+  // Normalize bare "/" (or empty hash in static demo) to "/today" on initial mount and sync on Back / Forward
   useEffect(() => {
-    if (window.location.pathname === '/' || window.location.pathname === '') {
-      window.history.replaceState(window.history.state, '', buildUrl(navRef.current));
+    if (IS_STATIC_DEMO) {
+      if (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/') {
+        window.history.replaceState(window.history.state, '', formatBrowserUrl(navRef.current));
+      }
+    } else if (window.location.pathname === '/' || window.location.pathname === '') {
+      window.history.replaceState(window.history.state, '', formatBrowserUrl(navRef.current));
     }
     const onPop = () => {
-      const parsed = parseLocation(window.location.pathname, window.location.search);
+      const parsed = readLocationState();
       navRef.current = parsed;
       applyUrlState(parsed);
       setSearchOpen(false);
@@ -222,7 +226,11 @@ export function App() {
       setSideDrawerOpen(false);
     };
     window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    if (IS_STATIC_DEMO) window.addEventListener('hashchange', onPop);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      if (IS_STATIC_DEMO) window.removeEventListener('hashchange', onPop);
+    };
   }, [applyUrlState]);
 
   const showToast = useCallback((msg: string) => setToast(msg), []);

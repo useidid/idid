@@ -6,7 +6,7 @@
  * Backed by 100% synthetic demo data (`seedDemoDatabase`). Zero real sessions are ever touched.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -44,6 +44,7 @@ async function captureLocaleSet(browser, baseUrl, tz, locale, outDir) {
     viewport: { width: 1360, height: 860 },
     deviceScaleFactor: 2,
     timezoneId: tz,
+    locale: isZh ? 'zh-CN' : 'en-US',
   });
   try {
     const page = await context.newPage();
@@ -86,8 +87,9 @@ async function captureLocaleSet(browser, baseUrl, tz, locale, outDir) {
     await compositePage.setViewportSize({ width: 1200, height: 680 });
     await compositePage.setContent(`
       <!doctype html>
-      <html>
+      <html lang="${isZh ? 'zh-CN' : 'en'}">
         <head>
+          <meta charset="utf-8" />
           <style>
             * { box-sizing: border-box; margin: 0; padding: 0; }
             body {
@@ -99,7 +101,11 @@ async function captureLocaleSet(browser, baseUrl, tz, locale, outDir) {
               gap: 36px;
               padding: 40px;
               background: linear-gradient(135deg, #f3f5f9 0%, #e9eef6 50%, #f5f5f7 100%);
-              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
+              font-family: ${
+                isZh
+                  ? '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif'
+                  : '-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans CJK SC", sans-serif'
+              };
             }
             .card-frame {
               border-radius: 18px;
@@ -167,31 +173,25 @@ async function renderSvgIconsToPng(browser, assetsDir) {
   }
 }
 
-async function renderSocialPreview(browser, assetsDir, locale = 'en') {
+function buildSocialPreviewHtml(assetsDir, locale = 'en') {
   const isZh = locale === 'zh';
   const iconSvg = readFileSync(join(assetsDir, 'icon-light.svg'), 'utf8');
   const previewPath = isZh ? join(assetsDir, 'zh', 'preview-calendar.png') : join(assetsDir, 'preview-calendar.png');
   const previewB64 = readFileSync(previewPath).toString('base64');
-  const outDir = isZh ? join(assetsDir, 'zh') : assetsDir;
-  mkdirSync(outDir, { recursive: true });
   const winUrl = '127.0.0.1:3777/calendar';
   const imgCropCss = 'width: 874px; height: auto; margin-left: -154px; margin-top: -8px;';
-  const outFile = 'social-preview.png';
   const subtitleHtml = isZh
     ? '汇总你的所有 AI 对话，随时回顾与复盘'
     : 'A local work log &amp; review tool for all your AI coding agents.';
   const metaHtml = isZh
     ? '100% 本地 &nbsp;·&nbsp; 多机汇总 &nbsp;·&nbsp; 内置 MCP'
     : '100% Local &nbsp;·&nbsp; Multi-Machine &nbsp;·&nbsp; Built-in MCP';
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 640 },
-    deviceScaleFactor: 2,
-  });
-  try {
-    const page = await context.newPage();
-    await page.setContent(`
+  const fontFamily = isZh
+    ? '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", sans-serif'
+    : '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+  return `
       <!doctype html>
-      <html>
+      <html lang="${isZh ? 'zh-CN' : 'en'}">
         <head>
           <meta charset="utf-8" />
           <style>
@@ -200,7 +200,7 @@ async function renderSocialPreview(browser, assetsDir, locale = 'en') {
               width: 1280px;
               height: 640px;
               overflow: hidden;
-              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Noto Sans SC", "Inter", "Segoe UI", sans-serif;
+              font-family: ${fontFamily};
               -webkit-font-smoothing: antialiased;
               background: linear-gradient(135deg, #FAFAFC 0%, #F3F6FB 58%, #ECEFF6 100%);
               color: #18181B;
@@ -429,7 +429,23 @@ async function renderSocialPreview(browser, assetsDir, locale = 'en') {
           </div>
         </body>
       </html>
-    `);
+    `;
+}
+
+async function renderSocialPreview(browser, assetsDir, locale = 'en') {
+  const isZh = locale === 'zh';
+  const outDir = isZh ? join(assetsDir, 'zh') : assetsDir;
+  mkdirSync(outDir, { recursive: true });
+  const outFile = 'social-preview.png';
+  const html = buildSocialPreviewHtml(assetsDir, locale);
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 640 },
+    deviceScaleFactor: 2,
+    locale: isZh ? 'zh-CN' : 'en-US',
+  });
+  try {
+    const page = await context.newPage();
+    await page.setContent(html);
     await page.waitForTimeout(150);
     const outPath = join(outDir, outFile);
     await page.screenshot({ path: outPath });
@@ -441,8 +457,86 @@ async function renderSocialPreview(browser, assetsDir, locale = 'en') {
   }
 }
 
+function renderSocialPreviewWithChromeCli(chromeBin, assetsDir, locale = 'en') {
+  const isZh = locale === 'zh';
+  const outDir = isZh ? join(assetsDir, 'zh') : assetsDir;
+  mkdirSync(outDir, { recursive: true });
+  const outPath = join(outDir, 'social-preview.png');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'idid-social-'));
+  try {
+    const htmlPath = join(tmpDir, `social-${locale}.html`);
+    const profileDir = join(tmpDir, 'profile');
+    writeFileSync(htmlPath, buildSocialPreviewHtml(assetsDir, locale), 'utf8');
+    const res = spawnSync(
+      chromeBin,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--hide-scrollbars',
+        '--window-size=1280,640',
+        '--force-device-scale-factor=2',
+        `--lang=${isZh ? 'zh-CN' : 'en-US'}`,
+        `--user-data-dir=${profileDir}`,
+        `--screenshot=${outPath}`,
+        `file://${htmlPath}`,
+      ],
+      { stdio: 'pipe' },
+    );
+    if (res.status !== 0) {
+      throw new Error(`Chrome CLI failed (${res.status}): ${res.stderr?.toString() || ''}`);
+    }
+    const relOut = isZh ? 'docs/assets/zh/social-preview.png' : 'docs/assets/social-preview.png';
+    console.log(`exported ${relOut} (${(readFileSync(outPath).length / 1024).toFixed(1)} KB)`);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function findLocalChrome() {
+  const candidates = [
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? null;
+}
+
 async function main() {
   const socialOnly = process.argv.includes('--social-only');
+  if (socialOnly) {
+    const assetsDir = join(rootDir, 'docs', 'assets');
+    let pw = null;
+    try {
+      pw = loadPlaywright();
+    } catch {
+      pw = null;
+    }
+    if (pw) {
+      const launchOpts = {
+        headless: true,
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+          ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+          : {}),
+      };
+      const browser = await pw.chromium.launch(launchOpts);
+      try {
+        await renderSocialPreview(browser, assetsDir, 'en');
+        await renderSocialPreview(browser, assetsDir, 'zh');
+      } finally {
+        await browser.close();
+      }
+      return;
+    }
+    const chromeBin = findLocalChrome();
+    if (!chromeBin) throw new Error('Neither Playwright nor local Chrome/Chromium was found.');
+    renderSocialPreviewWithChromeCli(chromeBin, assetsDir, 'en');
+    renderSocialPreviewWithChromeCli(chromeBin, assetsDir, 'zh');
+    return;
+  }
+
   const { chromium } = loadPlaywright();
   const launchOpts = {
     headless: true,
@@ -450,18 +544,6 @@ async function main() {
       ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
       : {}),
   };
-
-  if (socialOnly) {
-    const browser = await chromium.launch(launchOpts);
-    try {
-      const assetsDir = join(rootDir, 'docs', 'assets');
-      await renderSocialPreview(browser, assetsDir, 'en');
-      await renderSocialPreview(browser, assetsDir, 'zh');
-    } finally {
-      await browser.close();
-    }
-    return;
-  }
 
   const { openDatabase } = await import('../src/schema.ts');
   const { createHttpServer } = await import('../src/server.ts');

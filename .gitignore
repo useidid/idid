@@ -3,6 +3,7 @@ node_modules/
 web/node_modules/
 web/dist/
 dist/
+dist-pages/
 coverage/
 *.tsbuildinfo
 
