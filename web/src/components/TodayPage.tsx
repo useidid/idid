@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Clock, Inbox, RefreshCw, X } from 'lucide-react';
 import {
+  ADHOC_GROUP_ID,
   api,
   assignDistinctSlots,
   colorSlot,
@@ -298,15 +299,21 @@ export function TodayPage({
     );
   }, [todaySessions]);
 
-  // Strict Today By-Topic: group ONLY today's classified sessions by L2 topic
-  const orderedGroups = useMemo(() => {
+  // Strict Today By-Topic: group today's classified sessions by L2 topic, and split unlinked into 待归类 vs 临时对话
+  const { orderedGroups, todayPendingSessions, todayAdhocSessions } = useMemo(() => {
     const map = new Map<
       string,
       { topic: Topic; items: CalendarSessionItem[]; latestAt: number; todayDurMs: number; agents: Set<string> }
     >();
+    const pending: CalendarSessionItem[] = [];
+    const adhoc: CalendarSessionItem[] = [];
     for (const s of todaySessions) {
       const target = resolveDisplayTopic(s);
-      if (!target) continue;
+      if (!target) {
+        if (s.topicsReviewed) adhoc.push(s);
+        else pending.push(s);
+        continue;
+      }
       const activeAt = s.periodLastActiveAt ?? s.lastActiveAt;
       const durMs = s.focusTimeMs > 0 ? s.focusTimeMs : (s.periodAgentTimeMs ?? 0);
       const existing = map.get(target.id);
@@ -325,7 +332,15 @@ export function TodayPage({
         });
       }
     }
-    return [...map.values()].sort((a, b) => b.latestAt - a.latestAt);
+    const byRecent = (a: CalendarSessionItem, b: CalendarSessionItem) =>
+      (b.periodLastActiveAt ?? b.lastActiveAt) - (a.periodLastActiveAt ?? a.lastActiveAt);
+    pending.sort(byRecent);
+    adhoc.sort(byRecent);
+    return {
+      orderedGroups: [...map.values()].sort((a, b) => b.latestAt - a.latestAt),
+      todayPendingSessions: pending,
+      todayAdhocSessions: adhoc,
+    };
   }, [todaySessions, resolveDisplayTopic]);
 
   // Top-3 7-day classified topic focus share + remainder ("Other") segment so the bar accounts for 100%
@@ -339,7 +354,7 @@ export function TodayPage({
     const nonEmpty = overview.groups
       .filter((g) => g.focusShare > 0 || g.sessions > 0)
       .sort((a, b) => b.focusShare - a.focusShare || b.sessions - a.sessions);
-    const classified = nonEmpty.filter((g) => g.id !== null).slice(0, 3);
+    const classified = nonEmpty.filter((g) => g.id !== null && g.id !== ADHOC_GROUP_ID).slice(0, 3);
     const slots = assignDistinctSlots(classified, (g) => g.id);
     const top = classified.map((g, idx) => ({
       id: g.id!,
@@ -354,7 +369,11 @@ export function TodayPage({
     const otherPct = Math.max(0, Math.round(100 - sumExact));
     if (top.length > 0 && rest.length > 0 && otherPct > 0) {
       const restLabel = (g: (typeof rest)[number]) =>
-        g.id === null ? bi('未归类', 'Unclassified') : g.name;
+        g.id === ADHOC_GROUP_ID
+          ? bi('临时对话', 'Ad-hoc')
+          : g.id === null
+            ? bi('待归类', 'Unclassified')
+            : g.name;
       const lines = rest
         .slice(0, 8)
         .map((g) => `${restLabel(g)} ${Math.round(g.focusShare)}%`)
@@ -1042,8 +1061,10 @@ export function TodayPage({
                             {topic.name}
                           </span>
                         </button>
+                      ) : s.topicsReviewed ? (
+                        <span className="today-tl-topic-chip adhoc">{bi('临时对话', 'Ad-hoc')}</span>
                       ) : (
-                        <span className="today-tl-topic-chip muted">{bi('未归类', 'Unclassified')}</span>
+                        <span className="today-tl-topic-chip muted">{bi('待归类', 'Unclassified')}</span>
                       )}
                     </div>
 
@@ -1078,18 +1099,12 @@ export function TodayPage({
             );
           })}
         </section>
-      ) : orderedGroups.length === 0 ? (
+      ) : orderedGroups.length === 0 && todayPendingSessions.length === 0 && todayAdhocSessions.length === 0 ? (
         <section className="today-empty-box">
           <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--ink-2)' }}>
-            {bi(
-              `今天有 ${timelineSessions.length} 场对话尚未归类到事情下`,
-              `${timelineSessions.length} sessions today are still unclassified`,
-            )}
+            {bi('今天还没有新的对话记录', 'No sessions recorded today yet')}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <button type="button" className="mac-btn" onClick={() => triggerClassify('7d')}>
-              {bi('自动归类', 'Auto-Classify')}
-            </button>
             <button
               type="button"
               className="mac-btn-ghost"
@@ -1309,6 +1324,159 @@ export function TodayPage({
               </div>
             );
           })}
+
+          {[
+            {
+              key: '__pending__',
+              label: bi('待归类', 'Unclassified'),
+              items: todayPendingSessions,
+              isAdhoc: false,
+            },
+            {
+              key: ADHOC_GROUP_ID,
+              label: bi('临时对话', 'Ad-hoc'),
+              items: todayAdhocSessions,
+              isAdhoc: true,
+            },
+          ]
+            .filter((bucket) => bucket.items.length > 0)
+            .map(({ key, label, items, isAdhoc }) => {
+              const bucketDurMs = items.reduce(
+                (acc, s) => acc + (s.focusTimeMs > 0 ? s.focusTimeMs : (s.periodAgentTimeMs ?? 0)),
+                0,
+              );
+              const bucketAgents = [...new Set(items.map((s) => s.agent))];
+              const isExpanded = Boolean(expandedTopics[key]);
+              const visibleItems = isExpanded ? items.slice(0, 10) : items.slice(0, 3);
+              const hiddenCount = items.length - visibleItems.length;
+              return (
+                <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div
+                    className="hair-b"
+                    style={{
+                      paddingBottom: 8,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0, flex: 1 }}>
+                      <TopicGlyph status="active" colorIdx={0} />
+                      <h2
+                        className="truncate"
+                        style={{
+                          margin: 0,
+                          fontSize: 15,
+                          fontWeight: 550,
+                          letterSpacing: '-0.015em',
+                          color: isAdhoc ? 'var(--ink-3)' : 'var(--ink-2)',
+                        }}
+                      >
+                        {label}
+                      </h2>
+                      <span className="num" style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+                        {bi(`${items.length} 场`, `${items.length}`)}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                      {!isAdhoc && (
+                        <button
+                          type="button"
+                          className="mac-btn-ghost"
+                          style={{ height: 24, padding: '0 7px', fontSize: 11.5, color: 'var(--ink-2)' }}
+                          onClick={() => triggerClassify('7d')}
+                        >
+                          {bi('归类新对话', 'Classify')}
+                        </button>
+                      )}
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        {bucketAgents.slice(0, 3).map((ag) => (
+                          <AgentMark key={ag} agent={ag} size={11} />
+                        ))}
+                      </span>
+                      <span className="num" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
+                        {bucketDurMs >= 30_000
+                          ? fmtDuration(bucketDurMs)
+                          : bi(`${items.length} 场`, `${items.length}s`)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                    {visibleItems.map((s) => {
+                      const activeAt = s.periodLastActiveAt ?? s.lastActiveAt;
+                      const durLabel = formatTodaySessionDuration(s);
+                      return (
+                        <div
+                          key={s.id}
+                          onClick={() => onOpenSession(s.id)}
+                          className="paper-row"
+                          style={{
+                            padding: '7px 8px',
+                            margin: '0 -8px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 12,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+                            <span
+                              className="truncate"
+                              style={{ fontSize: 13.5, fontWeight: 450, color: isAdhoc ? 'var(--ink-2)' : 'var(--ink)' }}
+                            >
+                              {sessionDisplayTitle(s)}
+                            </span>
+                          </div>
+                          <span
+                            className="num"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              fontSize: 12,
+                              color: 'var(--ink-3)',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <AgentMark agent={s.agent} size={10.5} />
+                            <span>
+                              {getAgentMeta(s.agent).short} · {formatLocalTime(activeAt)}
+                              {durLabel ? ` · ${durLabel}` : ''}
+                            </span>
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                    {(hiddenCount > 0 || isExpanded) && items.length > 3 && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 2 }}>
+                        <button
+                          type="button"
+                          className="mac-btn-ghost"
+                          style={{ height: 24, padding: '0 6px', fontSize: 12, color: 'var(--ink-3)' }}
+                          onClick={() => setExpandedTopics((prev) => ({ ...prev, [key]: !prev[key] }))}
+                        >
+                          {isExpanded ? (
+                            <>
+                              <ChevronDown size={12.5} strokeWidth={1.6} />
+                              <span>{bi('收起', 'Collapse')}</span>
+                            </>
+                          ) : (
+                            <>
+                              <ChevronRight size={12.5} strokeWidth={1.6} />
+                              <span>{bi(`展开今日其余 ${hiddenCount} 场对话`, `Show ${hiddenCount} more today`)}</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
         </section>
       )}
 

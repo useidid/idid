@@ -217,6 +217,8 @@ export interface HeatmapResponse {
   days: HeatmapDay[];
 }
 
+export const ADHOC_GROUP_ID = '__adhoc__';
+
 export interface CalendarSessionItem {
   id: string;
   title: string | null;
@@ -246,6 +248,7 @@ export interface CalendarSessionItem {
   outcome: { state: string; note?: string } | null;
   topicLinks: { topicId: string; topicName: string; parentId: string | null; source: Source; reason: string | null }[];
   linkSource: Source | null;
+  topicsReviewed?: boolean;
 }
 
 export interface CalendarTopicSpan {
@@ -390,6 +393,7 @@ export interface SessionReadResponse {
     ignored?: boolean;
     ignoredSource?: Source | null;
     ignoredAt?: number | null;
+    topicsReviewed?: boolean;
   };
   turns: {
     id: string;

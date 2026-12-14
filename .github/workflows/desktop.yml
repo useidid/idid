@@ -21,21 +21,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (arm64)
+          - label: macOS (arm64 + x64)
             os: macos-latest
-            target: aarch64-apple-darwin
-            arch_slug: macos-arm64
-            bundles: app,dmg
-          - label: macOS Intel (x64)
-            os: macos-latest
-            target: x86_64-apple-darwin
-            arch_slug: macos-x64
-            bundles: app,dmg
+            rust_targets: aarch64-apple-darwin, x86_64-apple-darwin
+            arch_slug: macos
           - label: Windows (x64)
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             arch_slug: windows-x64
-            bundles: nsis
 
     runs-on: ${{ matrix.os }}
 
@@ -55,72 +48,96 @@ jobs:
           npm --prefix web ci
           npm run build
 
-      - name: Stage idid runtime and portable Node binary
-        env:
-          BUNDLED_NODE_VERSION: ${{ inputs.node_version || '22.24.0' }}
-        run: |
-          node desktop/scripts/prepare-sidecar.mjs --target ${{ matrix.target }} --node-version "$BUNDLED_NODE_VERSION"
-        shell: bash
-
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./desktop/src-tauri -> target"
 
-      - name: Run Rust unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-            cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target ${{ matrix.target }} --no-run
-          else
-            cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target ${{ matrix.target }}
-          fi
-
       - name: Install Tauri CLI
         run: npm --prefix desktop install
 
-      - name: Build Tauri desktop installer
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
-        run: npm --prefix desktop run build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-
-      - name: Verify macOS bundle signature and bundled Node
+      - name: Build, test, and verify macOS installers (arm64 + x64)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          BUNDLED_NODE_VERSION: ${{ inputs.node_version || '22.24.0' }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
         run: |
           set -euo pipefail
-          BUNDLE_DIR="desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
-          APP_PATH="$BUNDLE_DIR/macos/idid.app"
-          DMG_PATH="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+          mkdir -p desktop-dist
 
-          test -d "$APP_PATH"
-          test -f "$DMG_PATH"
+          CURRENT_MNT=""
+          cleanup_mnt() {
+            if [ -n "$CURRENT_MNT" ]; then
+              hdiutil detach "$CURRENT_MNT" -force >/dev/null 2>&1 || true
+              rmdir "$CURRENT_MNT" 2>/dev/null || true
+              CURRENT_MNT=""
+            fi
+          }
+          trap cleanup_mnt EXIT
 
-          echo "=== Verifying built app bundle ==="
-          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          codesign -dvv "$APP_PATH" 2>&1
-          NODE_SIGN_INFO="$(codesign -dvv "$APP_PATH/Contents/MacOS/idid-node" 2>&1)"
-          echo "$NODE_SIGN_INFO"
-          if echo "$NODE_SIGN_INFO" | grep -q "TeamIdentifier=HX7739G8FX"; then
-            echo "ERROR: idid-node still carries upstream Node.js Foundation signature instead of build signing identity" >&2
-            exit 1
-          fi
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            echo "================ Building macOS target: $TARGET ================"
+            node desktop/scripts/prepare-sidecar.mjs --target "$TARGET" --node-version "$BUNDLED_NODE_VERSION"
 
-          echo "=== Verifying app bundle inside DMG ==="
-          MNT_DIR="$(mktemp -d)"
-          trap 'hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true; rmdir "$MNT_DIR" 2>/dev/null || true' EXIT
-          hdiutil attach -readonly -nobrowse -mountpoint "$MNT_DIR" "$DMG_PATH"
-          codesign --verify --deep --strict --verbose=2 "$MNT_DIR/idid.app"
+            if [ "$TARGET" = "x86_64-apple-darwin" ]; then
+              cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target "$TARGET" --no-run
+            else
+              cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target "$TARGET"
+            fi
 
-          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            "$MNT_DIR/idid.app/Contents/MacOS/idid-node" -e "import('node:sqlite').then(({DatabaseSync})=>{ new DatabaseSync(':memory:').exec('SELECT 1'); console.log('BUNDLED_NODE_OK'); })"
-          fi
+            npm --prefix desktop run build -- --target "$TARGET" --bundles app,dmg
+
+            BUNDLE_DIR="desktop/src-tauri/target/$TARGET/release/bundle"
+            APP_PATH="$BUNDLE_DIR/macos/idid.app"
+            DMG_PATH="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+
+            test -d "$APP_PATH"
+            test -f "$DMG_PATH"
+
+            echo "=== Verifying built app bundle ($TARGET) ==="
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+            codesign -dvv "$APP_PATH" 2>&1
+            NODE_SIGN_INFO="$(codesign -dvv "$APP_PATH/Contents/MacOS/idid-node" 2>&1)"
+            echo "$NODE_SIGN_INFO"
+            if echo "$NODE_SIGN_INFO" | grep -q "TeamIdentifier=HX7739G8FX"; then
+              echo "ERROR: idid-node ($TARGET) still carries upstream Node.js Foundation signature" >&2
+              exit 1
+            fi
+
+            echo "=== Verifying app bundle inside DMG ($TARGET) ==="
+            CURRENT_MNT="$(mktemp -d)"
+            hdiutil attach -readonly -nobrowse -mountpoint "$CURRENT_MNT" "$DMG_PATH"
+            codesign --verify --deep --strict --verbose=2 "$CURRENT_MNT/idid.app"
+
+            if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+              "$CURRENT_MNT/idid.app/Contents/MacOS/idid-node" -e "import('node:sqlite').then(({DatabaseSync})=>{ new DatabaseSync(':memory:').exec('SELECT 1'); console.log('BUNDLED_NODE_OK'); })"
+            fi
+
+            cleanup_mnt
+            cp "$DMG_PATH" desktop-dist/
+          done
+
+          echo "=== Verifying both macOS DMGs are staged ==="
+          ls -lh desktop-dist/
+          find desktop-dist -maxdepth 1 -type f -name '*aarch64*.dmg' | grep -q .
+          find desktop-dist -maxdepth 1 -type f -name '*x64*.dmg' | grep -q .
+
+      - name: Stage Windows runtime, run Rust tests, and build NSIS installer
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          BUNDLED_NODE_VERSION: ${{ inputs.node_version || '22.24.0' }}
+        run: |
+          set -euo pipefail
+          node desktop/scripts/prepare-sidecar.mjs --target x86_64-pc-windows-msvc --node-version "$BUNDLED_NODE_VERSION"
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target x86_64-pc-windows-msvc
+          npm --prefix desktop run build -- --target x86_64-pc-windows-msvc --bundles nsis
 
       - name: Package and verify Windows portable zip
         if: runner.os == 'Windows'
@@ -227,21 +244,20 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $verifyRoot, $stageRoot
           }
 
-      - name: Collect installer files
+      - name: Collect Windows installer files
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p desktop-dist
-          BUNDLE_DIR="desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            find "$BUNDLE_DIR/dmg" -maxdepth 1 -type f -name '*.dmg' -exec cp {} desktop-dist/ \;
-          else
-            find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f -name '*.exe' -exec cp {} desktop-dist/ \;
-            if find desktop-dist -maxdepth 1 -type f -name '*.msi' | grep -q .; then
-              echo "ERROR: unexpected .msi artifact found" >&2
-              exit 1
-            fi
+          BUNDLE_DIR="desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f -name '*.exe' -exec cp {} desktop-dist/ \;
+          if find desktop-dist -maxdepth 1 -type f -name '*.msi' | grep -q .; then
+            echo "ERROR: unexpected .msi artifact found" >&2
+            exit 1
           fi
+          find desktop-dist -maxdepth 1 -type f -name '*-portable.zip' | grep -q .
+          find desktop-dist -maxdepth 1 -type f -name '*-setup.exe' | grep -q .
           ls -lh desktop-dist/
 
       - name: Upload desktop installer artifact

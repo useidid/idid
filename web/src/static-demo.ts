@@ -87,6 +87,7 @@ export interface StaticSessionRecord {
     reason: string | null;
   }[];
   linkSource: Source | null;
+  topicsReviewed?: boolean;
   hasFileEdit: boolean;
   annotations: SessionReadResponse['annotations'];
   modifiedFiles: { path: string; edits: number }[];
@@ -499,16 +500,29 @@ function handleOverview(ds: StaticLocaleDataset, qs: URLSearchParams, lang: 'zh'
       const rk = repoGroupKey(s);
       addGroup(rk.key ?? '__none__', rk.key, rk.label, s.id, sFocusMs, sAgentMs, winTurns.length, sHuman);
     } else if (s.topicLinks.length === 0) {
-      addGroup(
-        '__unclassified__',
-        null,
-        lang === 'zh' ? '未归类' : 'Unclassified',
-        s.id,
-        sFocusMs,
-        sAgentMs,
-        winTurns.length,
-        sHuman,
-      );
+      if (s.topicsReviewed) {
+        addGroup(
+          '__adhoc__',
+          '__adhoc__',
+          lang === 'zh' ? '临时对话' : 'Ad-hoc',
+          s.id,
+          sFocusMs,
+          sAgentMs,
+          winTurns.length,
+          sHuman,
+        );
+      } else {
+        addGroup(
+          '__unclassified__',
+          null,
+          lang === 'zh' ? '待归类' : 'Unclassified',
+          s.id,
+          sFocusMs,
+          sAgentMs,
+          winTurns.length,
+          sHuman,
+        );
+      }
     } else {
       const shareDiv = s.topicLinks.length;
       for (const link of s.topicLinks) {
@@ -871,6 +885,7 @@ function handleCalendar(ds: StaticLocaleDataset, qs: URLSearchParams): CalendarR
         reason: l.reason,
       })),
       linkSource: s.linkSource,
+      topicsReviewed: Boolean(s.topicsReviewed),
     });
 
     for (const l of s.topicLinks) {
@@ -977,7 +992,7 @@ function handleCalendar(ds: StaticLocaleDataset, qs: URLSearchParams): CalendarR
 }
 
 function computeUnclassifiedCounts(sessions: StaticSessionRecord[], nowMs: number): UnclassifiedRangeCounts {
-  const unlinked = sessions.filter((s) => s.topicLinks.length === 0);
+  const unlinked = sessions.filter((s) => s.topicLinks.length === 0 && !s.topicsReviewed);
   const cut7 = nowMs - 7 * DAY_MS;
   const cut30 = nowMs - 30 * DAY_MS;
   return {
@@ -997,7 +1012,7 @@ function handleUnclassified(ds: StaticLocaleDataset, qs: URLSearchParams): Uncla
   const pool = agentFilter ? ds.sessions.filter((s) => s.agent === agentFilter) : ds.sessions;
   const counts = computeUnclassifiedCounts(pool, toMs);
   const matched = pool
-    .filter((s) => s.topicLinks.length === 0 && (isAll || (s.lastActiveAt >= fromMs && s.lastActiveAt <= toMs + DAY_MS)))
+    .filter((s) => s.topicLinks.length === 0 && !s.topicsReviewed && (isAll || (s.lastActiveAt >= fromMs && s.lastActiveAt <= toMs + DAY_MS)))
     .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
 
   const items: UnclassifiedSessionItem[] = matched.slice(0, limit).map((s) => ({
@@ -1053,6 +1068,7 @@ function handleSessionRead(ds: StaticLocaleDataset, id: string, qs: URLSearchPar
       title: s.title,
       project: s.project,
       gitBranch: s.gitBranch,
+      topicsReviewed: Boolean(s.topicsReviewed),
     },
     turns: sliced.map((t) => {
       if (mode === 'human_only') {

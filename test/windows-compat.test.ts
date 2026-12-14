@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { isAbsoluteAnyPath, normalizePrivacyCwd, parseConfig, resolveDefaultAgentRoot } from '../src/config.ts';
 import {
@@ -204,4 +205,22 @@ test('sshTarRemoteCommand generates safe read-only remote tar command for Window
   assert.ok(cmd.includes("[ -d \"$d\" ] || exit 23"));
   assert.ok(cmd.includes("'./projects/*/*.jsonl'"));
   assert.ok(cmd.includes('tar -cf - -T -'));
+});
+
+test('Windows npm.cmd spawns in scripts/idid.mjs and scripts/build-static-demo.mjs enable shell on win32', () => {
+  const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  for (const rel of ['scripts/idid.mjs', 'scripts/build-static-demo.mjs']) {
+    const src = readFileSync(join(rootDir, rel), 'utf8');
+    const calls = [...src.matchAll(/spawnSync\([\s\S]*?\}\s*\);/g)]
+      .map((m) => m[0])
+      .filter((block) => /npm(?:\.cmd|Cmd)/.test(block));
+    assert.ok(calls.length > 0, `expected at least one npm spawnSync call in ${rel}`);
+    for (const call of calls) {
+      assert.match(
+        call,
+        /shell:\s*(?:isWin|process\.platform === 'win32')/,
+        `missing win32 shell option in ${rel}:\n${call}`,
+      );
+    }
+  }
 });

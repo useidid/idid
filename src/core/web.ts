@@ -227,6 +227,8 @@ export interface AgentBreakdownItem {
   share: number;
 }
 
+export const ADHOC_GROUP_ID = '__adhoc__';
+
 export interface DashboardOverview {
   stats: Stats;
   groupBy: 'topic' | 'repo';
@@ -307,15 +309,19 @@ export function dashboardOverview(
   const pureThinkingRatio =
     totalMainSessions === 0 ? 0 : Math.round((pureThinkingSessions / totalMainSessions) * 1000) / 10;
 
-  const unlinkedInWindow =
-    get<{ n: number }>(
-      db,
-      `SELECT COUNT(DISTINCT s.id) AS n
-         FROM turns t JOIN sessions s ON s.id = t.session_id
-        WHERE ${mainConds.join(' AND ')}
-          AND NOT EXISTS (SELECT 1 FROM topic_links l WHERE l.session_id = s.id)`,
-      ...mainParams,
-    )?.n ?? 0;
+  const unlinkedRows = all<{ sessionId: string; reviewed: number }>(
+    db,
+    `SELECT s.id AS sessionId,
+            CASE WHEN EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.analyzer = 'topics') THEN 1 ELSE 0 END AS reviewed
+       FROM turns t JOIN sessions s ON s.id = t.session_id
+      WHERE ${mainConds.join(' AND ')}
+        AND NOT EXISTS (SELECT 1 FROM topic_links l WHERE l.session_id = s.id)
+      GROUP BY s.id`,
+    ...mainParams,
+  );
+  const pendingUnlinkedIds = unlinkedRows.filter((r) => r.reviewed === 0).map((r) => r.sessionId);
+  const adhocUnlinkedIds = unlinkedRows.filter((r) => r.reviewed === 1).map((r) => r.sessionId);
+  const unlinkedInWindow = unlinkedRows.length;
 
   const totalUnclassifiedCount = compact
     ? unlinkedInWindow
@@ -339,7 +345,7 @@ export function dashboardOverview(
     });
   } else {
     // Count distinct sessions per topic in [from, to) for richer topic bars.
-    const topicSessionCounts = new Map<string | null, number>();
+    const topicSessionCounts = new Map<string, number>();
     for (const row of all<{ topicId: string; sessions: number }>(
       db,
       `SELECT l.topic_id AS topicId, COUNT(DISTINCT l.session_id) AS sessions
@@ -352,18 +358,91 @@ export function dashboardOverview(
     )) {
       topicSessionCounts.set(row.topicId, row.sessions);
     }
-    topicSessionCounts.set(null, unlinkedInWindow);
 
-    groups = s.byTopic.map((t) => ({
-      id: t.topicId,
-      name: t.name ?? '未归类',
-      focusTimeMs: t.focusTimeMs,
-      focusShare: t.focusShare,
-      agentTimeMs: t.agentTimeMs,
-      sessions: topicSessionCounts.get(t.topicId) ?? 0,
-      turns: t.turns,
-      humanInputs: t.humanInputs,
-    }));
+    const pctOfTotalFocus = (ms: number) =>
+      s.focus.timeMs === 0 ? 0 : Math.round((ms / s.focus.timeMs) * 1000) / 10;
+
+    groups = [];
+    for (const t of s.byTopic) {
+      if (t.topicId !== null) {
+        groups.push({
+          id: t.topicId,
+          name: t.name ?? '待归类',
+          focusTimeMs: t.focusTimeMs,
+          focusShare: t.focusShare,
+          agentTimeMs: t.agentTimeMs,
+          sessions: topicSessionCounts.get(t.topicId) ?? 0,
+          turns: t.turns,
+          humanInputs: t.humanInputs,
+        });
+        continue;
+      }
+      // Split unlinked bucket into never-reviewed ("待归类") and reviewed-and-skipped ("临时对话"),
+      // omitting empty buckets cleanly.
+      if (pendingUnlinkedIds.length > 0 && adhocUnlinkedIds.length === 0) {
+        groups.push({
+          id: null,
+          name: '待归类',
+          focusTimeMs: t.focusTimeMs,
+          focusShare: t.focusShare,
+          agentTimeMs: t.agentTimeMs,
+          sessions: pendingUnlinkedIds.length,
+          turns: t.turns,
+          humanInputs: t.humanInputs,
+        });
+      } else if (pendingUnlinkedIds.length === 0 && adhocUnlinkedIds.length > 0) {
+        groups.push({
+          id: ADHOC_GROUP_ID,
+          name: '临时对话',
+          focusTimeMs: t.focusTimeMs,
+          focusShare: t.focusShare,
+          agentTimeMs: t.agentTimeMs,
+          sessions: adhocUnlinkedIds.length,
+          turns: t.turns,
+          humanInputs: t.humanInputs,
+        });
+      } else if (pendingUnlinkedIds.length > 0 && adhocUnlinkedIds.length > 0) {
+        const pendingStats = stats(db, {
+          from: opts.from,
+          to: opts.to,
+          timezone: opts.timezone,
+          presenceGapMinutes: opts.presenceGapMinutes,
+          agent: opts.agent,
+          host: opts.host,
+          sessionIds: pendingUnlinkedIds,
+        });
+        const adhocStats = stats(db, {
+          from: opts.from,
+          to: opts.to,
+          timezone: opts.timezone,
+          presenceGapMinutes: opts.presenceGapMinutes,
+          agent: opts.agent,
+          host: opts.host,
+          sessionIds: adhocUnlinkedIds,
+        });
+        groups.push({
+          id: null,
+          name: '待归类',
+          focusTimeMs: pendingStats.focus.timeMs,
+          focusShare: pctOfTotalFocus(pendingStats.focus.timeMs),
+          agentTimeMs: pendingStats.agent.timeMs,
+          sessions: pendingUnlinkedIds.length,
+          turns: pendingStats.turns,
+          humanInputs: pendingStats.humanInputs,
+        });
+        groups.push({
+          id: ADHOC_GROUP_ID,
+          name: '临时对话',
+          focusTimeMs: adhocStats.focus.timeMs,
+          focusShare: pctOfTotalFocus(adhocStats.focus.timeMs),
+          agentTimeMs: adhocStats.agent.timeMs,
+          sessions: adhocUnlinkedIds.length,
+          turns: adhocStats.turns,
+          humanInputs: adhocStats.humanInputs,
+        });
+      }
+    }
+    groups.sort((a, b) => b.focusTimeMs - a.focusTimeMs || b.agentTimeMs - a.agentTimeMs || b.sessions - a.sessions);
   }
 
   // High-signal-only stalled topics (prefer returning 0 items over noisy inactivity guesses):
@@ -796,6 +875,7 @@ export interface CalendarSessionItem {
     reason: string | null;
   }[];
   linkSource: Source | null;
+  topicsReviewed: boolean;
 }
 
 export interface CalendarTopicSpan {
@@ -903,6 +983,7 @@ export function calendarView(
     firstInput: string | null;
     lastConclusion: string | null;
     lastStatus: TurnStatus;
+    topicsReviewed: number;
   }>(
     db,
     `WITH bounds AS (
@@ -930,7 +1011,8 @@ export function calendarView(
             (SELECT SUBSTR(input_text, 1, 160) FROM turns
               WHERE session_id = s.id AND initiator = 'human' ORDER BY idx ASC LIMIT 1) AS firstInput,
             SUBSTR(last_t.conclusion_text, 1, 200) AS lastConclusion,
-            last_t.status AS lastStatus
+            last_t.status AS lastStatus,
+            CASE WHEN EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.analyzer = 'topics') THEN 1 ELSE 0 END AS topicsReviewed
        FROM bounds b
        JOIN sessions s ON s.id = b.session_id
        JOIN turns last_t ON last_t.session_id = s.id AND last_t.idx = b.last_idx
@@ -1163,6 +1245,7 @@ export function calendarView(
       outcome: rawOutcome ? (JSON.parse(rawOutcome) as { state: OutcomeState; note?: string }) : null,
       topicLinks: dedupLinks,
       linkSource,
+      topicsReviewed: Boolean(r.topicsReviewed),
     };
   });
 

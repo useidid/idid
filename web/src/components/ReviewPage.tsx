@@ -7,6 +7,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import {
+  ADHOC_GROUP_ID,
   api,
   assignDistinctSlots,
   colorSlot,
@@ -331,19 +332,23 @@ export function ReviewPage({
     const sorted = [...overview.groups]
       .filter((g) => g.focusShare > 0 || g.sessions > 0)
       .sort((a, b) => b.focusShare - a.focusShare || b.sessions - a.sessions);
+    const isNeutralGroup = (g: { id: string | null; name: string }) =>
+      isUnknownRepo(g.name) || g.id === null || g.id === ADHOC_GROUP_ID;
     const labelOf = (g: { id: string | null; name: string }) =>
       isUnknownRepo(g.name)
         ? bi('未识别仓库', 'No repo')
-        : g.id === null && (g.name === '未归类' || !g.name)
-          ? bi('未归类', 'Unclassified')
-          : shortProjectIfRepo(g.name, groupBy);
+        : g.id === ADHOC_GROUP_ID
+          ? bi('临时对话', 'Ad-hoc')
+          : g.id === null && (g.name === '未归类' || g.name === '待归类' || !g.name)
+            ? bi('待归类', 'Unclassified')
+            : shortProjectIfRepo(g.name, groupBy);
     const picks = sorted.slice(0, 4);
-    const slots = assignDistinctSlots(picks, (g) => (isUnknownRepo(g.name) ? null : (g.id ?? g.name)));
+    const slots = assignDistinctSlots(picks, (g) => (isNeutralGroup(g) ? null : (g.id ?? g.name)));
     const top = picks.map((g, i) => ({
       id: g.id,
       name: labelOf(g),
       pct: g.focusShare,
-      slot: isUnknownRepo(g.name) ? 0 : slots[i] || (i % 6) + 1,
+      slot: isNeutralGroup(g) ? 0 : slots[i] || (i % 6) + 1,
       tooltip: `${labelOf(g)} ${g.focusShare}%`,
     }));
     if (sorted.length <= 4) return top;
@@ -874,9 +879,13 @@ function WeekMatrix({
     const byTopic = new Map<string, { name: string; topicId: string | null; items: CalendarSessionItem[] }>();
     for (const s of cal.sessions) {
       const primary = s.topicLinks[0];
-      const key = primary ? primary.topicId : '__unclassified__';
+      const key = primary ? primary.topicId : s.topicsReviewed ? ADHOC_GROUP_ID : '__unclassified__';
       const cur = byTopic.get(key) ?? {
-        name: primary ? primary.topicName : bi('未归类', 'Unclassified'),
+        name: primary
+          ? primary.topicName
+          : s.topicsReviewed
+            ? bi('临时对话', 'Ad-hoc')
+            : bi('待归类', 'Unclassified'),
         topicId: primary ? primary.topicId : null,
         items: [],
       };
@@ -898,10 +907,11 @@ function WeekMatrix({
   }
 
   rows.sort((a, b) => {
-    const aUnk = a.id === '__unclassified__' || a.id === '(no project)';
-    const bUnk = b.id === '__unclassified__' || b.id === '(no project)';
-    if (aUnk && !bUnk) return 1;
-    if (!aUnk && bUnk) return -1;
+    const rankOf = (id: string) =>
+      id === ADHOC_GROUP_ID ? 2 : id === '__unclassified__' || id === '(no project)' ? 1 : 0;
+    const ra = rankOf(a.id);
+    const rb = rankOf(b.id);
+    if (ra !== rb) return ra - rb;
     const fa = a.items.reduce((acc, s) => acc + (s.focusTimeMs || s.agentTimeMs), 0);
     const fb = b.items.reduce((acc, s) => acc + (s.focusTimeMs || s.agentTimeMs), 0);
     return fb - fa || b.items.length - a.items.length;
@@ -1009,6 +1019,7 @@ function WeekMatrix({
                       textAlign: 'left',
                       fontSize: 13.5,
                       fontWeight: 500,
+                      color: row.id === ADHOC_GROUP_ID ? 'var(--ink-3)' : undefined,
                       cursor: row.topicId ? 'pointer' : 'default',
                       minWidth: 0,
                     }}
@@ -1295,7 +1306,9 @@ function DayTimeline({
                         : shortProject(s.project)
                       : link
                         ? link.topicName
-                        : bi('未归类', 'Unclassified');
+                        : s.topicsReviewed
+                          ? bi('临时对话', 'Ad-hoc')
+                          : bi('待归类', 'Unclassified');
                   return (
                     <div
                       key={s.id}

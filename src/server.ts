@@ -1032,7 +1032,9 @@ export function createHttpServer(opts: HttpServerOptions): {
         }));
         const meta = reqDb
           .prepare(
-            'SELECT agent, host, kind, manual_scope AS manualScope, ignored, ignored_source AS ignoredSource, ignored_at AS ignoredAt FROM sessions WHERE id = ?',
+            `SELECT agent, host, kind, manual_scope AS manualScope, ignored, ignored_source AS ignoredSource, ignored_at AS ignoredAt,
+                    CASE WHEN EXISTS (SELECT 1 FROM runs r WHERE r.session_id = sessions.id AND r.analyzer = 'topics') THEN 1 ELSE 0 END AS topicsReviewed
+               FROM sessions WHERE id = ?`,
           )
           .get(sessionId) as
           | {
@@ -1043,6 +1045,7 @@ export function createHttpServer(opts: HttpServerOptions): {
               ignored: number;
               ignoredSource: string | null;
               ignoredAt: number | null;
+              topicsReviewed: number;
             }
           | undefined;
         const scopeResolver = createScopeResolver(reqDb, liveScopeConfig());
@@ -1070,6 +1073,7 @@ export function createHttpServer(opts: HttpServerOptions): {
           ignored: Boolean(meta?.ignored),
           ignoredSource: meta?.ignoredSource ?? null,
           ignoredAt: meta?.ignoredAt ?? null,
+          topicsReviewed: Boolean(meta?.topicsReviewed),
         };
         sendJson(res, 200, { mode, ...data, session: sessionWithMeta, topicLinks, annotations, modifiedFiles });
         return;

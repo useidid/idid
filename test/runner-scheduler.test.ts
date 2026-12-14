@@ -28,7 +28,13 @@ import {
   lastWeeklyConsolidateSlot,
   ServerScheduler,
 } from '../src/core/scheduler.ts';
-import { pendingAutoClassifyIds, unclassifiedSessions } from '../src/core/web.ts';
+import {
+  ADHOC_GROUP_ID,
+  calendarView,
+  dashboardOverview,
+  pendingAutoClassifyIds,
+  unclassifiedSessions,
+} from '../src/core/web.ts';
 import {
   deleteTopic,
   getTopicProgress,
@@ -2085,4 +2091,95 @@ test('desktop startup catch-up: overdue schedule slots, persisted state, disable
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }
+});
+
+test('topicsReviewed splits unlinked sessions into 待归类 (null) and 临时对话 (__adhoc__) across calendarView, dashboardOverview, and GET /api/sessions/:id', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-adhoc-split-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  t.after(() => db.close());
+
+  const dayStart = Date.UTC(2026, 5, 15, 0, 0, 0);
+  const sTopic = seed(db, 'topic-sess', [
+    turn('ts-1', 0, 120, { startedAt: dayStart + 1 * 3600_000, endedAt: dayStart + 1 * 3600_000 + 180_000 }),
+  ]);
+  const sAdhoc = seed(db, 'adhoc-sess', [
+    turn('as-1', 0, 120, { startedAt: dayStart + 2 * 3600_000, endedAt: dayStart + 2 * 3600_000 + 180_000 }),
+  ]);
+  const sPending = seed(db, 'pending-sess', [
+    turn('ps-1', 0, 120, { startedAt: dayStart + 3 * 3600_000, endedAt: dayStart + 3 * 3600_000 + 180_000 }),
+  ]);
+
+  const t1 = upsertTopic(db, { name: '核心研发', source: 'user' });
+  setTopicLinks(db, {
+    sessions: [
+      { sessionId: sTopic, links: [{ topicId: t1.id, reason: 'main work' }] },
+      { sessionId: sAdhoc, links: [] },
+    ],
+    source: 'model',
+    engine: 'cli:test',
+  });
+
+  // 1. calendarView exposes accurate topicsReviewed flag
+  const cal = calendarView(db, {
+    view: 'day',
+    from: dayStart,
+    to: dayStart + 86_400_000,
+    timezone: 'UTC',
+    groupBy: 'topic',
+  });
+  const byId = new Map(cal.sessions.map((s) => [s.id, s]));
+  assert.equal(byId.get(sTopic)?.topicsReviewed, true);
+  assert.equal(byId.get(sAdhoc)?.topicsReviewed, true);
+  assert.equal(byId.get(sAdhoc)?.topicLinks.length, 0);
+  assert.equal(byId.get(sPending)?.topicsReviewed, false);
+  assert.equal(byId.get(sPending)?.topicLinks.length, 0);
+
+  // 2. dashboardOverview splits unlinked into 待归类 (id: null) + 临时对话 (id: __adhoc__)
+  const ovBoth = dashboardOverview(db, {
+    from: dayStart,
+    to: dayStart + 86_400_000,
+    timezone: 'UTC',
+    groupBy: 'topic',
+    now: dayStart + 5 * 3600_000,
+  });
+  const gTopic = ovBoth.groups.find((g) => g.id === t1.id);
+  const gPending = ovBoth.groups.find((g) => g.id === null);
+  const gAdhoc = ovBoth.groups.find((g) => g.id === ADHOC_GROUP_ID);
+  assert.ok(gTopic && gTopic.sessions === 1);
+  assert.ok(gPending && gPending.name === '待归类' && gPending.sessions === 1);
+  assert.ok(gAdhoc && gAdhoc.name === '临时对话' && gAdhoc.sessions === 1);
+
+  // 3. GET /api/sessions/:id reports topicsReviewed accurately
+  const { server } = createHttpServer({ db, dbPath, configPath: join(dir, 'config.json') });
+  const port = await listenOnSafePort(server);
+  try {
+    const adhocDetail = await (await fetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(sAdhoc)}`)).json();
+    const pendingDetail = await (
+      await fetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(sPending)}`)
+    ).json();
+    assert.equal(adhocDetail.session.topicsReviewed, true);
+    assert.equal(pendingDetail.session.topicsReviewed, false);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  // 4. Once all unlinked sessions are reviewed as ad-hoc, no empty 待归类 bucket is emitted
+  setTopicLinks(db, {
+    sessions: [{ sessionId: sPending, links: [] }],
+    source: 'model',
+    engine: 'cli:test',
+  });
+  const ovAdhocOnly = dashboardOverview(db, {
+    from: dayStart,
+    to: dayStart + 86_400_000,
+    timezone: 'UTC',
+    groupBy: 'topic',
+    now: dayStart + 5 * 3600_000,
+  });
+  assert.equal(ovAdhocOnly.groups.find((g) => g.id === null), undefined);
+  const gAdhocAll = ovAdhocOnly.groups.find((g) => g.id === ADHOC_GROUP_ID);
+  assert.ok(gAdhocAll && gAdhocAll.name === '临时对话' && gAdhocAll.sessions === 2);
 });

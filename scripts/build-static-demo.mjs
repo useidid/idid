@@ -174,6 +174,7 @@ async function exportLocaleDataset(lang, tmpDir) {
         outcome: s.outcome,
         topicLinks: linkRows,
         linkSource: s.linkSource,
+        topicsReviewed: s.topicsReviewed,
         hasFileEdit: fileEditSessions.has(s.id),
         annotations,
         modifiedFiles,
@@ -424,12 +425,15 @@ async function main() {
   }
 
   // Build static web bundle into dist-pages/ via Vite
+  const isWin = process.platform === 'win32';
   const viteRes = spawnSync(
-    process.platform === 'win32' ? 'npm.cmd' : 'npm',
+    isWin ? 'npm.cmd' : 'npm',
     ['--prefix', 'web', 'run', 'build'],
     {
       cwd: rootDir,
       stdio: 'inherit',
+      shell: isWin,
+      windowsHide: true,
       env: {
         ...process.env,
         VITE_STATIC_DEMO: '1',

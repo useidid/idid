@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Copy, Download, X } from 'lucide-react';
 import {
+  ADHOC_GROUP_ID,
   api,
   assignDistinctSlots,
   formatLocalDate,
@@ -175,18 +176,22 @@ export function ShareCardModal({
     .filter((g) => g.focusShare > 0 || g.sessions > 0)
     .sort((a, b) => b.focusShare - a.focusShare || b.sessions - a.sessions);
   const top3Raw = rankedGroups.slice(0, 3);
-  const top3Slots = assignDistinctSlots(top3Raw, (g) => (isUnknownRepo(g.name) ? null : (g.id ?? g.name)));
+  const isNeutralGroup = (g: { id: string | null; name: string }) =>
+    isUnknownRepo(g.name) || g.id === null || g.id === ADHOC_GROUP_ID;
+  const top3Slots = assignDistinctSlots(top3Raw, (g) => (isNeutralGroup(g) ? null : (g.id ?? g.name)));
   const top3 = top3Raw.map((g, i) => ({
     name:
       isUnknownRepo(g.name)
         ? bi('未识别仓库', 'No repo')
-        : g.id === null && (g.name === '未归类' || !g.name)
-          ? bi('未归类', 'Unclassified')
-          : data.groupBy === 'repo'
-            ? shortProject(g.name)
-            : g.name,
+        : g.id === ADHOC_GROUP_ID
+          ? bi('临时对话', 'Ad-hoc')
+          : g.id === null && (g.name === '未归类' || g.name === '待归类' || !g.name)
+            ? bi('待归类', 'Unclassified')
+            : data.groupBy === 'repo'
+              ? shortProject(g.name)
+              : g.name,
     pct: Math.round(g.focusShare),
-    color: pal.cats[isUnknownRepo(g.name) ? 0 : top3Slots[i] || (i % 6) + 1]!,
+    color: pal.cats[isNeutralGroup(g) ? 0 : top3Slots[i] || (i % 6) + 1]!,
   }));
   const top3PctSum = top3.reduce((acc, g) => acc + g.pct, 0);
   const otherGroupsCount = Math.max(0, rankedGroups.length - top3.length);

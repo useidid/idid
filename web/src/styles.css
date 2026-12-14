@@ -2000,6 +2000,17 @@ button {
   background: var(--subtle);
   color: var(--ink-3);
 }
+.today-tl-topic-chip.adhoc {
+  color: var(--ink-3);
+  background: transparent;
+  border: 1px solid var(--line);
+  opacity: 0.78;
+  cursor: default;
+}
+.today-tl-topic-chip.adhoc:hover {
+  background: transparent;
+  color: var(--ink-3);
+}
 .today-tl-meta {
   display: inline-flex;
   align-items: center;

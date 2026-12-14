@@ -32,7 +32,8 @@ function ensureWebBuilt(showSteps) {
     return;
   }
 
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const isWin = process.platform === 'win32';
+  const npmCmd = isWin ? 'npm.cmd' : 'npm';
   const webNodeModules = join(rootDir, 'web', 'node_modules');
   if (!existsSync(webNodeModules)) {
     console.log(
@@ -43,6 +44,8 @@ function ensureWebBuilt(showSteps) {
     const installRes = spawnSync(npmCmd, ['--prefix', 'web', 'install', '--no-audit', '--no-fund'], {
       cwd: rootDir,
       stdio: 'inherit',
+      shell: isWin,
+      windowsHide: true,
     });
     if (installRes.status !== 0) {
       console.error('Failed to install web UI dependencies.');
@@ -58,6 +61,8 @@ function ensureWebBuilt(showSteps) {
   const buildRes = spawnSync(npmCmd, ['--prefix', 'web', 'run', 'build'], {
     cwd: rootDir,
     stdio: 'inherit',
+    shell: isWin,
+    windowsHide: true,
   });
   if (buildRes.status !== 0) {
     console.error('Failed to build web UI bundle.');

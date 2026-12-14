@@ -684,7 +684,12 @@ export function SessionDrawer({
                   onChange={(val) => void handleAssign(val)}
                   ariaLabel={bi('归类到事情', 'Assign topic')}
                   options={[
-                    { value: '', label: bi('未归类', 'Unclassified') },
+                    {
+                      value: '',
+                      label: data?.session.topicsReviewed
+                        ? bi('临时对话', 'Ad-hoc')
+                        : bi('待归类', 'Unclassified'),
+                    },
                     ...allTopics.map((t) => ({ value: t.id, label: topicOptionLabel(t) })),
                   ]}
                 />
