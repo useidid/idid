@@ -44,6 +44,7 @@ import { ingestSession, INTERNAL_RUN_MARKER } from '../src/ingest.ts';
 import { openDatabase } from '../src/schema.ts';
 import { createHttpServer } from '../src/server.ts';
 import { cleanAntigravityUserInput } from '../src/sources/antigravity.ts';
+import { formatLocal, parseTime } from '../src/time.ts';
 import { seed, turn } from './helpers.ts';
 
 // WHATWG Fetch blocks a small set of ports (e.g. 6000, 6665-6669, 10080) that Windows ephemeral allocation can occasionally pick.
@@ -1243,10 +1244,9 @@ test('mergeTopics, deleteTopic, <=3 depth guard, topic-progress archive + undo, 
   const configPath = join(dir, 'config.json');
   const db = openDatabase(dbPath);
   const now = Date.now();
-  const localMidnight = new Date(now);
-  localMidnight.setHours(0, 5, 0, 0);
-  const s1Ts = Math.max(localMidnight.getTime(), now - 2 * 3600_000);
-  const s2Ts = Math.max(localMidnight.getTime() + 60_000, now - 1 * 3600_000);
+  const shanghaiMidnight = parseTime(formatLocal(now, 'Asia/Shanghai').slice(0, 10), 'Asia/Shanghai');
+  const s1Ts = Math.max(shanghaiMidnight + 5 * 60_000, now - 2 * 3600_000);
+  const s2Ts = Math.max(shanghaiMidnight + 6 * 60_000, now - 1 * 3600_000);
 
   const s1 = seedSession(db, 'up3-s1', s1Ts, 'https://github.com/demo/app');
   const s2 = seedSession(db, 'up3-s2', s2Ts, 'https://github.com/demo/app');
