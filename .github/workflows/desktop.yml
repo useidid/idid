@@ -25,14 +25,17 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             arch_slug: macos-arm64
+            bundles: app,dmg
           - label: macOS Intel (x64)
             os: macos-latest
             target: x86_64-apple-darwin
             arch_slug: macos-x64
+            bundles: app,dmg
           - label: Windows (x64)
             os: windows-latest
             target: x86_64-pc-windows-msvc
             arch_slug: windows-x64
+            bundles: nsis
 
     runs-on: ${{ matrix.os }}
 
@@ -69,11 +72,160 @@ jobs:
         with:
           workspaces: "./desktop/src-tauri -> target"
 
+      - name: Run Rust unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target ${{ matrix.target }} --no-run
+          else
+            cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib --target ${{ matrix.target }}
+          fi
+
       - name: Install Tauri CLI
         run: npm --prefix desktop install
 
       - name: Build Tauri desktop installer
-        run: npm --prefix desktop run build -- --target ${{ matrix.target }}
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+        run: npm --prefix desktop run build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Verify macOS bundle signature and bundled Node
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          APP_PATH="$BUNDLE_DIR/macos/idid.app"
+          DMG_PATH="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+
+          test -d "$APP_PATH"
+          test -f "$DMG_PATH"
+
+          echo "=== Verifying built app bundle ==="
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dvv "$APP_PATH" 2>&1
+          NODE_SIGN_INFO="$(codesign -dvv "$APP_PATH/Contents/MacOS/idid-node" 2>&1)"
+          echo "$NODE_SIGN_INFO"
+          if echo "$NODE_SIGN_INFO" | grep -q "TeamIdentifier=HX7739G8FX"; then
+            echo "ERROR: idid-node still carries upstream Node.js Foundation signature instead of build signing identity" >&2
+            exit 1
+          fi
+
+          echo "=== Verifying app bundle inside DMG ==="
+          MNT_DIR="$(mktemp -d)"
+          trap 'hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true; rmdir "$MNT_DIR" 2>/dev/null || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT_DIR" "$DMG_PATH"
+          codesign --verify --deep --strict --verbose=2 "$MNT_DIR/idid.app"
+
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            "$MNT_DIR/idid.app/Contents/MacOS/idid-node" -e "import('node:sqlite').then(({DatabaseSync})=>{ new DatabaseSync(':memory:').exec('SELECT 1'); console.log('BUNDLED_NODE_OK'); })"
+          fi
+
+      - name: Package and verify Windows portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $portableName = "idid_${version}_x64-portable"
+          $stageRoot = Join-Path $PWD "portable-stage"
+          $stageDir = Join-Path $stageRoot $portableName
+          $distDir = Join-Path $PWD "desktop-dist"
+          $zipPath = Join-Path $distDir "${portableName}.zip"
+
+          New-Item -ItemType Directory -Force -Path $stageDir, $distDir | Out-Null
+          Copy-Item "desktop/src-tauri/target/x86_64-pc-windows-msvc/release/idid-desktop.exe" (Join-Path $stageDir "idid.exe")
+          Copy-Item "desktop/src-tauri/binaries/idid-node-x86_64-pc-windows-msvc.exe" (Join-Path $stageDir "idid-node.exe")
+          Copy-Item -Recurse "desktop/src-tauri/resources" (Join-Path $stageDir "resources")
+
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+
+          # Unpack portable zip to a fresh temp directory and verify layout + live bundled Node startup
+          $verifyRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("idid-portable-verify-" + [System.Guid]::NewGuid().ToString("N"))
+          try {
+            Expand-Archive -Path $zipPath -DestinationPath $verifyRoot -Force
+            $unpacked = Join-Path $verifyRoot $portableName
+            foreach ($rel in @("idid.exe", "idid-node.exe", "resources\app\dist\cli.js", "resources\app\web\dist\index.html", "resources\app\skills\idid\SKILL.md")) {
+              $full = Join-Path $unpacked $rel
+              if (-not (Test-Path $full)) {
+                throw "Missing expected file in portable zip: $rel"
+              }
+            }
+
+            $smokeScript = Join-Path $verifyRoot "verify-portable.mjs"
+            @'
+          import assert from 'node:assert/strict';
+          import { spawn } from 'node:child_process';
+          import { mkdtempSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+
+          const root = process.argv[2];
+          const nodeBin = join(root, 'idid-node.exe');
+          const cliJs = join(root, 'resources', 'app', 'dist', 'cli.js');
+          const appCwd = join(root, 'resources', 'app');
+          const fakeHome = mkdtempSync(join(tmpdir(), 'idid-win-smoke-'));
+
+          const child = spawn(nodeBin, [cliJs, 'serve', '--port', '0', '--bind', '127.0.0.1', '--no-open'], {
+            cwd: appCwd,
+            env: { ...process.env, IDID_DESKTOP: '1', IDID_HOME: fakeHome, USERPROFILE: fakeHome, HOME: fakeHome },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+
+          let out = '';
+          let err = '';
+          try {
+            const readyUrl = await new Promise((resolve, reject) => {
+              const t = setTimeout(() => reject(new Error(`Timeout waiting for IDID_READY_URL. stdout=${out} stderr=${err}`)), 15000);
+              child.stdout.setEncoding('utf8');
+              child.stdout.on('data', (c) => {
+                out += c;
+                for (const line of out.split(/\r?\n/)) {
+                  if (line.trim().startsWith('IDID_READY_URL=')) {
+                    clearTimeout(t);
+                    resolve(line.trim().slice('IDID_READY_URL='.length));
+                    return;
+                  }
+                }
+              });
+              child.stderr.setEncoding('utf8');
+              child.stderr.on('data', (c) => { err += c; });
+              child.once('exit', (code, sig) => {
+                clearTimeout(t);
+                reject(new Error(`idid-node exited early (code=${code}, sig=${sig}): ${err}`));
+              });
+            });
+
+            assert.match(readyUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
+            const hRes = await fetch(`${readyUrl}/api/health`);
+            assert.equal(hRes.status, 200);
+            const hJson = await hRes.json();
+            assert.deepEqual(hJson, { ok: true, desktop: true });
+
+            const pRes = await fetch(`${readyUrl}/`);
+            assert.equal(pRes.status, 200);
+            const html = await pRes.text();
+            assert.ok(html.includes('<div id="root">'));
+            console.log(`WINDOWS_PORTABLE_SMOKE: PASS (${readyUrl})`);
+          } finally {
+            if (child.exitCode === null) {
+              const exited = new Promise((r) => child.once('exit', r));
+              child.kill();
+              await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
+            }
+            rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+          }
+          '@ | Set-Content -Encoding UTF8 $smokeScript
+
+            & (Join-Path $unpacked "idid-node.exe") $smokeScript $unpacked
+            if ($LASTEXITCODE -ne 0) {
+              throw "Windows portable smoke verification failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $verifyRoot, $stageRoot
+          }
 
       - name: Collect installer files
         shell: bash
@@ -84,11 +236,10 @@ jobs:
           if [ "${{ runner.os }}" = "macOS" ]; then
             find "$BUNDLE_DIR/dmg" -maxdepth 1 -type f -name '*.dmg' -exec cp {} desktop-dist/ \;
           else
-            if [ -d "$BUNDLE_DIR/nsis" ]; then
-              find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f -name '*.exe' -exec cp {} desktop-dist/ \;
-            fi
-            if [ -d "$BUNDLE_DIR/msi" ]; then
-              find "$BUNDLE_DIR/msi" -maxdepth 1 -type f -name '*.msi' -exec cp {} desktop-dist/ \;
+            find "$BUNDLE_DIR/nsis" -maxdepth 1 -type f -name '*.exe' -exec cp {} desktop-dist/ \;
+            if find desktop-dist -maxdepth 1 -type f -name '*.msi' | grep -q .; then
+              echo "ERROR: unexpected .msi artifact found" >&2
+              exit 1
             fi
           fi
           ls -lh desktop-dist/
@@ -127,6 +278,6 @@ jobs:
             Optional native desktop installers (Tauri 2 + bundled Node.js 22; zero background daemon, shares `~/.idid`).
             The CLI (`npx useidid`) remains the primary way to run idid.
 
-            > **Unsigned build first-launch instructions / 未签名首次放行说明**
-            > - **macOS (`.dmg`)**: Drag `idid.app` to Applications, then run `xattr -cr /Applications/idid.app` once in Terminal (or click **Open Anyway** in System Settings → Privacy & Security).
-            > - **Windows (`.exe` / `.msi`)**: If SmartScreen prompts, click **More info → Run anyway** (更多信息 → 仍要运行).
+            > **First-launch instructions (unnotarized build) / 未公证首次放行说明**
+            > - **macOS (`.dmg`, ad-hoc signed)**: Drag `idid.app` to Applications, then run `xattr -cr /Applications/idid.app` once in Terminal (no manual `codesign` needed), or click **Open Anyway** in System Settings → Privacy & Security.
+            > - **Windows — Portable `.zip` (Recommended / 推荐)**: Download `idid_<version>_x64-portable.zip`, extract anywhere, and double-click `idid.exe` directly (no installation, exits cleanly when closed). Optional `*-setup.exe` installer is also attached if you need Start Menu integration or WebView2 bootstrapping on older Windows 10. If SmartScreen prompts, click **More info → Run anyway** (更多信息 → 仍要运行).

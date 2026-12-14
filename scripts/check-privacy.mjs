@@ -30,6 +30,7 @@ const TEXT_EXTS = new Set([
   '.txt',
   '.rs',
   '.toml',
+  '.plist',
 ]);
 
 // Assemble internal-leak patterns dynamically so this script remains safe for open-source distribution.

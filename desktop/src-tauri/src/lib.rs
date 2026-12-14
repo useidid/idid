@@ -84,6 +84,28 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\server\share` -> `\\server\share`).
+/// Tauri's `resource_dir()` on Windows returns `\\?\`-prefixed paths, which cause Node.js `fs.realpathSync`
+/// to throw `EISDIR` on startup.
+fn clean_windows_path(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    if let Some(prefix) = rest.get(..4) {
+        if prefix.eq_ignore_ascii_case(r"UNC\") {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 fn resolve_node_binary() -> PathBuf {
     let sidecar_name = if cfg!(windows) {
         "idid-node.exe"
@@ -94,23 +116,24 @@ fn resolve_node_binary() -> PathBuf {
     // Tauri 2 places `bundle.externalBin` binaries directly alongside the main executable
     // (Contents/MacOS/idid-node on macOS; next to idid.exe on Windows) with +x preserved.
     if let Ok(exe) = env::current_exe() {
+        let exe = clean_windows_path(exe);
         if let Some(exe_dir) = exe.parent() {
             let bundled = exe_dir.join(sidecar_name);
             if bundled.is_file() {
-                return bundled;
+                return clean_windows_path(bundled);
             }
         }
     }
 
     // Local dev fallback: look for staged sidecar under `src-tauri/binaries/`.
-    let binaries_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+    let binaries_dir = clean_windows_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"));
     if let Ok(entries) = std::fs::read_dir(&binaries_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with("idid-node") {
-                        return path;
+                        return clean_windows_path(path);
                     }
                 }
             }
@@ -121,20 +144,36 @@ fn resolve_node_binary() -> PathBuf {
 }
 
 fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let node_bin = resolve_node_binary();
+    let node_bin = clean_windows_path(resolve_node_binary());
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
+
+    // Prefer `<exe_dir>/resources` first so Windows portable `.zip` unpacks cleanly anywhere
+    // without relying on installer registry/resource metadata.
+    if let Ok(exe) = env::current_exe() {
+        let exe = clean_windows_path(exe);
+        if let Some(exe_dir) = exe.parent() {
+            candidate_roots.push(exe_dir.join("resources"));
+        }
+    }
+
     if let Ok(res_dir) = app.path().resource_dir() {
+        let res_dir = clean_windows_path(res_dir);
         candidate_roots.push(res_dir.join("resources"));
         candidate_roots.push(res_dir);
     }
+
     // Local dev fallback: `<repo>/desktop/src-tauri/resources`
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = clean_windows_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     candidate_roots.push(manifest_dir.join("resources"));
 
     for root in &candidate_roots {
         let cli_js = root.join("app").join("dist").join("cli.js");
         if cli_js.is_file() {
-            return Ok((node_bin, cli_js, root.join("app")));
+            return Ok((
+                clean_windows_path(node_bin),
+                clean_windows_path(cli_js),
+                clean_windows_path(root.join("app")),
+            ));
         }
     }
 
@@ -142,7 +181,11 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf),
     if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
         let repo_cli = repo_root.join("dist").join("cli.js");
         if repo_cli.is_file() {
-            return Ok((node_bin, repo_cli, repo_root.to_path_buf()));
+            return Ok((
+                clean_windows_path(node_bin),
+                clean_windows_path(repo_cli),
+                clean_windows_path(repo_root.to_path_buf()),
+            ));
         }
     }
 
@@ -341,4 +384,54 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_windows_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn clean_windows_path_strips_drive_verbatim_prefix() {
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"\\?\C:\Users\alice\AppData\Local\idid\resources\app\dist\cli.js")),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\idid\resources\app\dist\cli.js"),
+        );
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"\\?\d:\portable\idid")),
+            PathBuf::from(r"d:\portable\idid"),
+        );
+    }
+
+    #[test]
+    fn clean_windows_path_normalizes_unc_verbatim_prefix() {
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"\\?\UNC\fileserver\share\idid\cli.js")),
+            PathBuf::from(r"\\fileserver\share\idid\cli.js"),
+        );
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"\\?\unc\host\share\app")),
+            PathBuf::from(r"\\host\share\app"),
+        );
+    }
+
+    #[test]
+    fn clean_windows_path_preserves_regular_and_special_paths() {
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"C:\Users\alice\idid")),
+            PathBuf::from(r"C:\Users\alice\idid"),
+        );
+        assert_eq!(
+            clean_windows_path(PathBuf::from("/Applications/idid.app/Contents/Resources")),
+            PathBuf::from("/Applications/idid.app/Contents/Resources"),
+        );
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo")),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo"),
+        );
+        assert_eq!(
+            clean_windows_path(PathBuf::from(r"\\?\中文\path")),
+            PathBuf::from(r"\\?\中文\path"),
+        );
+    }
 }
