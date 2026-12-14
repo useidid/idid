@@ -603,6 +603,7 @@ export interface SourcesResponse {
   }[];
   sshAliases: string[];
   projects: { project: string; cwd: string | null; repoUrl: string | null; sessions: number; textStored: boolean }[];
+  mcpInstallCommand?: string;
   mcpConfigExample: Record<string, unknown>;
   syncing: boolean;
   syncState?: SyncProgressState;

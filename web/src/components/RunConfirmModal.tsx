@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, RefreshCw, X } from 'lucide-react';
+import { Check, Copy, RefreshCw, X } from 'lucide-react';
 import { api, computeReportPeriodRange, formatLocalDate, startOfLocalWeekMonday } from '../api.ts';
 import type {
   CliRunnerId,
@@ -254,6 +254,7 @@ export function RunConfirmModal({
   const [batchMode, setBatchMode] = useState<RunBatchMode>('single');
   const [organizeTab, setOrganizeTab] = useState<'auto-classify' | 'topic-consolidate'>('auto-classify');
   const [showUninstalledRunners, setShowUninstalledRunners] = useState(false);
+  const [copiedMcpInstall, setCopiedMcpInstall] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const isOrganizeModal =
@@ -1246,6 +1247,46 @@ export function RunConfirmModal({
                           {bi('始终可用', 'Always ready')}
                         </span>
                       </button>
+
+                      {choice === 'copy' && (
+                        <div
+                          className="hair-t"
+                          style={{
+                            padding: '8px 14px',
+                            background: 'var(--subtle)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            fontSize: 11.5,
+                            color: 'var(--ink-2)',
+                          }}
+                        >
+                          <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span>{bi('桌面端还没接 MCP？终端运行：', 'MCP not connected yet? Run:')}</span>
+                            <code className="mono" style={{ fontSize: 11, color: 'var(--ink)' }}>
+                              npx -y add-mcp &quot;idid mcp&quot; -n idid -g
+                            </code>
+                          </div>
+                          <button
+                            type="button"
+                            className="mac-btn"
+                            style={{ height: 24, fontSize: 11.5, flexShrink: 0 }}
+                            onClick={() => {
+                              void navigator.clipboard
+                                .writeText('npx -y add-mcp "idid mcp" -n idid -g')
+                                .then(() => {
+                                  setCopiedMcpInstall(true);
+                                  setTimeout(() => setCopiedMcpInstall(false), 1800);
+                                })
+                                .catch(() => {});
+                            }}
+                          >
+                            {copiedMcpInstall ? <Check size={11} strokeWidth={2.2} /> : <Copy size={11} strokeWidth={1.6} />}
+                            <span>{copiedMcpInstall ? bi('已复制', 'Copied') : bi('复制', 'Copy')}</span>
+                          </button>
+                        </div>
+                      )}
 
                       {uninstalled.length > 0 && (
                         <>

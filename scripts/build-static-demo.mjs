@@ -325,11 +325,12 @@ async function exportLocaleDataset(lang, tmpDir) {
       dbSources,
       sshAliases: [],
       projects,
+      mcpInstallCommand: 'npx -y add-mcp "idid mcp" -n idid -g',
       mcpConfigExample: {
         mcpServers: {
           idid: {
-            command: 'npx',
-            args: ['-y', 'useidid', 'mcp'],
+            command: 'idid',
+            args: ['mcp'],
           },
         },
       },

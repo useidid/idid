@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { AGENTS, isEphemeralNpxPath, isNodeModulesPath, readSshAliases, resolveCliEntry, resolveDefaultAgentRoot } from '../config.ts';
@@ -1792,6 +1793,7 @@ export interface SourcesStatusResponse {
   }[];
   sshAliases: string[];
   projects: { project: string; cwd: string | null; repoUrl: string | null; sessions: number; textStored: boolean }[];
+  mcpInstallCommand: string;
   mcpConfigExample: {
     mcpServers: {
       idid: {
@@ -1870,6 +1872,13 @@ export function sourcesStatus(
       ? { command: 'idid', args: ['mcp', '--db', opts.dbPath] }
       : { command: 'node', args: [resolveCliEntry(opts.repoDir), 'mcp', '--db', opts.dbPath] };
 
+  const defaultDbPath = resolve(join(homedir(), '.idid', 'idid.db'));
+  const mcpBaseCmd = isEphemeralNpxPath(opts.repoDir) ? 'npx -y useidid mcp' : 'idid mcp';
+  const mcpInstallCommand =
+    resolve(opts.dbPath) === defaultDbPath
+      ? `npx -y add-mcp "${mcpBaseCmd}" -n idid -g`
+      : `npx -y add-mcp "${mcpBaseCmd}" --args --db --args ${JSON.stringify(opts.dbPath)} -n idid -g`;
+
   return {
     configPath: opts.configPath,
     config: opts.config,
@@ -1877,6 +1886,7 @@ export function sourcesStatus(
     dbSources,
     sshAliases: readSshAliases(opts.sshConfigPath),
     projects,
+    mcpInstallCommand,
     mcpConfigExample: {
       mcpServers: {
         idid: mcpEntry,

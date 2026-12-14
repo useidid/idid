@@ -889,8 +889,8 @@ export function seedDemoDatabase(db: DatabaseSync, opts: DemoSeedOptions = {}): 
 
     for (let j = 0; j < count; j += 1) {
       bgIdx += 1;
-      // Keep Local Scripts untouched in last 9 days so it remains authentically stalled!
-      const pool = daysAgo <= 9 ? bgTemplates.slice(0, 5) : bgTemplates;
+      // Keep Local Scripts untouched from d10 onward so sScriptsStalled (d10 + 16h) is always its latest session!
+      const pool = daysAgo <= 11 ? bgTemplates.slice(0, 5) : bgTemplates;
       const tpl = pool[(bgIdx + daysAgo) % pool.length]!;
       const hr = HOUR_POOL[Math.floor(rand() * HOUR_POOL.length)]!;
       const minuteOffset = Math.floor(rand() * 40);

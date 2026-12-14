@@ -55,28 +55,18 @@
 
 环境要求：**Node.js `>= 22.16`**（直接使用内置 `node:sqlite`、`node:test` 与原生 TypeScript 支持，无需编译任何原生 C++ 依赖）。原生支持 **macOS、Linux 与 Windows**（远程 SSH 多机同步支持 `rsync`，在未装 `rsync` 的 Windows 10/11 上自动降级使用系统自带 `ssh` + `tar`）。
 
-### 1. 5 秒无损试玩 Demo
+### 1. 安装并启动
 
-使用 100% 合成演示数据体验全部界面，内置中英文秒切换，完全不碰你本机的 `~/.idid/idid.db`：
-
-```bash
-npx useidid demo
-```
-
-### 2. 零配置运行自己的本机数据
-
-不需要写任何配置文件，直接用 `npx` 启动或全局安装 `idid` 命令。几秒后在本地打开 `http://127.0.0.1:3777`（传 `--no-open` 可关闭自动开浏览器，SSH/CI 环境下自动跳过），并在后台实时扫描你本机已有 Agent 的会话记录：
+不需要写任何配置文件，全局安装后直接运行 `idid`，几秒后会在本地打开 `http://127.0.0.1:3777`（传 `--no-open` 可关闭自动开浏览器，SSH/CI 环境下自动跳过），并在后台实时扫描你本机已有 Agent 的会话记录：
 
 ```bash
-# 免安装直接启动
-npx useidid
-
-# 或全局安装后使用 idid 命令
 npm install -g useidid
 idid
 ```
 
-### 3. 从源码运行
+> 想先用合成演示数据预览界面（完全不碰 `~/.idid/idid.db`）？运行 `idid demo`。如果只是临时试玩不想全局安装，也可以直接用 `npx useidid` 或 `npx useidid demo`。
+
+### 2. 从源码运行
 
 ```bash
 git clone https://github.com/useidid/idid.git
@@ -92,7 +82,7 @@ npm start      # 在自己的本机对话上启动
 
 - **整体迁移数据目录**（包含 `idid.db`、`config.json`、`mirrors/`）：设置 `IDID_HOME`
   ```bash
-  IDID_HOME=/path/to/idid-data npx useidid
+  IDID_HOME=/path/to/idid-data idid
   ```
 - **单独指定 SQLite 文件路径**（适用于 `serve`、`sync`、`stats`、`mcp`）：传入 `--db`
   ```bash
@@ -151,7 +141,13 @@ readMode: dialogue
 
 ### 接入本地 MCP Server
 
-把下面配置粘进任意支持 MCP 的客户端（Claude Code、Codex、Antigravity、Cursor 等）：
+推荐用社区通用的 [`add-mcp`](https://github.com/neon-solutions/add-mcp) 一条命令自动写入（支持 **Antigravity、Claude Code、Claude Desktop、Codex、Cursor、OpenCode、Pi、VS Code、Windsurf** 等 28+ 客户端）：
+
+```bash
+npx -y add-mcp "idid mcp" -n idid -g
+```
+
+也可以手动粘贴进任意支持 MCP 的客户端配置：
 
 ```json
 {
@@ -164,18 +160,7 @@ readMode: dialogue
 }
 ```
 
-如果直接从本地克隆的源码目录运行，把 `command` / `args` 指向 `scripts/idid.mjs`（或构建后的 `dist/cli.js`）即可：
-
-```json
-{
-  "mcpServers": {
-    "idid": {
-      "command": "node",
-      "args": ["/path/to/idid/scripts/idid.mjs", "mcp"]
-    }
-  }
-}
-```
+若未全局安装，把命令里的 `"idid mcp"` 换成 `"npx -y useidid mcp"`（或源码目录下的 `node /path/to/idid/scripts/idid.mjs mcp`）即可。
 
 ### 安装内置 Skills
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -1297,4 +1297,26 @@ test('_npx and node_modules path safeguards: installSkills copies instead of sym
     command: 'idid',
     args: ['mcp', '--db', '/home/user/.idid/idid.db'],
   });
+  assert.equal(
+    npxStatus.mcpInstallCommand,
+    'npx -y add-mcp "npx -y useidid mcp" --args --db --args "/home/user/.idid/idid.db" -n idid -g',
+  );
+  assert.equal(
+    globalStatus.mcpInstallCommand,
+    'npx -y add-mcp "idid mcp" --args --db --args "/home/user/.idid/idid.db" -n idid -g',
+  );
+  const defaultDbGlobalStatus = sourcesStatus(db, {
+    configPath: join(dir, 'config.json'),
+    config: { hosts: null, privacy: [] },
+    dbPath: join(homedir(), '.idid', 'idid.db'),
+    repoDir: '/usr/local/lib/node_modules/useidid',
+  });
+  assert.equal(defaultDbGlobalStatus.mcpInstallCommand, 'npx -y add-mcp "idid mcp" -n idid -g');
+  const defaultDbNpxStatus = sourcesStatus(db, {
+    configPath: join(dir, 'config.json'),
+    config: { hosts: null, privacy: [] },
+    dbPath: join(homedir(), '.idid', 'idid.db'),
+    repoDir: join(dir, '_npx', 'hash123', 'node_modules', 'useidid'),
+  });
+  assert.equal(defaultDbNpxStatus.mcpInstallCommand, 'npx -y add-mcp "npx -y useidid mcp" -n idid -g');
 });

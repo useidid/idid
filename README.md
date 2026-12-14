@@ -55,28 +55,18 @@ Want to look around first with zero install? Open the **[Live Online Demo](https
 
 Requires **Node.js `>= 22.16`** (uses built-in `node:sqlite`, `node:test`, and native TypeScript support — zero native build toolchains). Supports **macOS, Linux, and Windows** (remote SSH sync works with `rsync` or Windows built-in `ssh` + `tar`).
 
-### 1. Try the 5-second Demo (untouched local data)
+### 1. Install & Start
 
-Preview the full interface with 100% synthetic data. Instant English / Chinese switching is built in, and your `~/.idid/idid.db` is never touched:
-
-```bash
-npx useidid demo
-```
-
-### 2. Start on Your Own Local Sessions
-
-Zero configuration required. Run directly with `npx` (or install globally for the `idid` command). It opens `http://127.0.0.1:3777` in your browser in seconds (pass `--no-open` to stay headless; auto-open is automatically skipped over SSH or CI) and scans your local AI agents live in the background:
+Zero configuration required. Install globally via npm and start `idid` — it opens `http://127.0.0.1:3777` in seconds (pass `--no-open` to stay headless; auto-open is skipped over SSH or CI) and indexes your local AI sessions in the background:
 
 ```bash
-# Run directly without installing
-npx useidid
-
-# Or install globally
 npm install -g useidid
 idid
 ```
 
-### 3. Run from Source
+> Want to preview with synthetic demo data first (`~/.idid/idid.db` untouched)? Run `idid demo`. To try once without installing globally, you can also run `npx useidid` or `npx useidid demo`.
+
+### 2. Run from Source
 
 ```bash
 git clone https://github.com/useidid/idid.git
@@ -92,7 +82,7 @@ By default, `idid` stores `idid.db`, `config.json`, and remote SSH mirrors in `~
 
 - **Move the entire data directory** (`idid.db`, `config.json`, `mirrors/`): set `IDID_HOME`
   ```bash
-  IDID_HOME=/path/to/idid-data npx useidid
+  IDID_HOME=/path/to/idid-data idid
   ```
 - **Override only the SQLite database file** (works with `serve`, `sync`, `stats`, and `mcp`): pass `--db`
   ```bash
@@ -151,7 +141,13 @@ Use the connected `idid` MCP tools to summarize my real engineering impact:
 
 ### Connect `idid` as an MCP Server
 
-Add this to your MCP client configuration (Claude Code, Codex, Antigravity, Cursor, etc.):
+Install across **Antigravity, Claude Code, Claude Desktop, Codex, Cursor, OpenCode, Pi, VS Code, Windsurf** and 20+ clients in one command via [`add-mcp`](https://github.com/neon-solutions/add-mcp):
+
+```bash
+npx -y add-mcp "idid mcp" -n idid -g
+```
+
+Or add it manually to your MCP client configuration:
 
 ```json
 {
@@ -164,18 +160,7 @@ Add this to your MCP client configuration (Claude Code, Codex, Antigravity, Curs
 }
 ```
 
-If running directly from a cloned repo without global install, point to `node /path/to/idid/dist/cli.js` (after `npm run build`) or `node /path/to/idid/scripts/idid.mjs`:
-
-```json
-{
-  "mcpServers": {
-    "idid": {
-      "command": "node",
-      "args": ["/path/to/idid/scripts/idid.mjs", "mcp"]
-    }
-  }
-}
-```
+If running without a global install, replace `"idid mcp"` with `"npx -y useidid mcp"` (or `node /path/to/idid/scripts/idid.mjs mcp` from a cloned repo).
 
 ### Install Built-in Skills
 

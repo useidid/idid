@@ -54,6 +54,7 @@ export function SettingsModal({
   const [runs, setRuns] = useState<RecentRunItem[]>([]);
   const [saving, setSaving] = useState(false);
   const [installingSkills, setInstallingSkills] = useState(false);
+  const [showManualMcpJson, setShowManualMcpJson] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
   const [addingHost, setAddingHost] = useState(false);
   const addHostFormRef = useRef<HTMLDivElement | null>(null);
@@ -466,6 +467,7 @@ export function SettingsModal({
     null,
   );
   const mcpJson = data ? JSON.stringify(data.mcpConfigExample, null, 2) : '';
+  const npxMcpCmd = data?.mcpInstallCommand || 'npx -y add-mcp "idid mcp" -n idid -g';
   const npxSkillsCmd = 'npx skills add useidid/idid';
 
   return (
@@ -1386,6 +1388,99 @@ export function SettingsModal({
             </div>
           ) : (
             <>
+              {/* Local MCP Installation via add-mcp + manual JSON fallback */}
+              <div className="hair-all" style={{ borderRadius: 9, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500 }}>{bi('接入本地 MCP', 'Connect Local MCP')}</div>
+                    <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 1 }}>
+                      {bi(
+                        '一条命令自动写入 Antigravity、Claude Code、Codex、Cursor、OpenCode 等 28+ 客户端',
+                        'Auto-installs into Antigravity, Claude Code, Codex, Cursor, OpenCode, and 28+ clients',
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="mac-btn"
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText(npxMcpCmd)
+                        .then(() => onToast(bi('已复制 MCP 安装命令', 'MCP install command copied')))
+                        .catch(() => onToast(bi('复制失败', 'Copy failed')));
+                    }}
+                  >
+                    <Copy size={13} strokeWidth={1.6} />
+                    <span>{bi('复制命令', 'Copy')}</span>
+                  </button>
+                </div>
+
+                <pre
+                  className="mono hair-all"
+                  style={{
+                    margin: 0,
+                    padding: '8px 10px',
+                    borderRadius: 7,
+                    background: 'var(--subtle)',
+                    color: 'var(--ink)',
+                    fontSize: 12,
+                    overflowX: 'auto',
+                  }}
+                >
+                  {npxMcpCmd}
+                </pre>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: 'var(--ink-3)' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowManualMcpJson((v) => !v)}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      color: 'var(--ink-2)',
+                      fontSize: 11.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {showManualMcpJson
+                      ? bi('收起手动 JSON 配置 ▴', 'Hide manual JSON ▴')
+                      : bi('或手动粘贴 JSON 配置 ▾', 'Or paste JSON manually ▾')}
+                  </button>
+                  <button
+                    type="button"
+                    className="mac-btn"
+                    style={{ height: 26, fontSize: 12 }}
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText(mcpJson)
+                        .then(() => onToast(bi('已复制 MCP JSON 配置', 'MCP JSON copied')))
+                        .catch(() => onToast(bi('复制失败', 'Copy failed')));
+                    }}
+                  >
+                    <Copy size={12} strokeWidth={1.6} />
+                    <span>{bi('复制 JSON', 'Copy JSON')}</span>
+                  </button>
+                </div>
+
+                {showManualMcpJson && (
+                  <pre
+                    className="mono hair-all"
+                    style={{
+                      margin: 0,
+                      padding: 10,
+                      borderRadius: 7,
+                      background: 'var(--subtle)',
+                      color: 'var(--ink-2)',
+                      fontSize: 11.5,
+                      overflowX: 'auto',
+                    }}
+                  >
+                    {mcpJson}
+                  </pre>
+                )}
+              </div>
+
               {/* Agent Skills Installation via npx skills add + local fallback */}
               <div className="hair-all" style={{ borderRadius: 9, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1440,40 +1535,6 @@ export function SettingsModal({
                     {installingSkills ? bi('安装中…', 'Installing…') : bi('本机一键安装', 'Install Locally')}
                   </button>
                 </div>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>{bi('本地 MCP 配置', 'Local MCP Config')}</span>
-                  <button
-                    type="button"
-                    className="mac-btn"
-                    onClick={() => {
-                      void navigator.clipboard
-                        .writeText(mcpJson)
-                        .then(() => onToast(bi('已复制 MCP 配置', 'MCP config copied')))
-                        .catch(() => onToast(bi('复制失败', 'Copy failed')));
-                    }}
-                  >
-                    <Copy size={13} strokeWidth={1.6} />
-                    <span>{bi('复制 JSON', 'Copy JSON')}</span>
-                  </button>
-                </div>
-
-                <pre
-                  className="mono hair-all"
-                  style={{
-                    margin: 0,
-                    padding: 12,
-                    borderRadius: 8,
-                    background: 'var(--subtle)',
-                    color: 'var(--ink-2)',
-                    fontSize: 12,
-                    overflowX: 'auto',
-                  }}
-                >
-                  {mcpJson}
-                </pre>
               </div>
 
               {/* Persisted Recent Runs with Undo */}
