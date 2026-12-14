@@ -9,16 +9,19 @@ function canonicalCompareCwd(raw: string): string {
   return /^[A-Za-z]:\//.test(norm) || norm.startsWith('\\\\') ? norm.toLowerCase() : norm;
 }
 
-function applies(rule: PrivacyRule, at: { cwd: string | null; repoUrl: string | null }): boolean {
-  if ('repoUrl' in rule) return at.repoUrl !== null && at.repoUrl.startsWith(rule.repoUrl);
-  if (at.cwd === null) return false;
-  // The directory itself or anything below it, not a sibling whose name merely starts the same.
-  const target = canonicalCompareCwd(at.cwd);
-  const base = canonicalCompareCwd(rule.cwd);
+export function cwdMatchesPrefix(cwd: string | null, ruleCwd: string): boolean {
+  if (cwd === null) return false;
+  const target = canonicalCompareCwd(cwd);
+  const base = canonicalCompareCwd(ruleCwd);
   if (target === base) return true;
   const sep = base.startsWith('\\\\') ? '\\' : '/';
   const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
   return target.startsWith(prefix);
+}
+
+function applies(rule: PrivacyRule, at: { cwd: string | null; repoUrl: string | null }): boolean {
+  if ('repoUrl' in rule) return at.repoUrl !== null && at.repoUrl.startsWith(rule.repoUrl);
+  return cwdMatchesPrefix(at.cwd, rule.cwd);
 }
 
 /** How a session run there is to be kept. Where several rules apply, the strictest does. */

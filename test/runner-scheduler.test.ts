@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -8,12 +8,24 @@ import test from 'node:test';
 import type { ChildProcess } from 'node:child_process';
 import { parseConfig, saveConfig } from '../src/config.ts';
 import { installSkills, listPlugins } from '../src/core/plugins.ts';
-import { detectCliRunners, hasEmbeddedAgyEffort, parseAgyModelsOutput } from '../src/core/runner.ts';
+import {
+  detectCliRunners,
+  formatMcpToolPhase,
+  hasEmbeddedAgyEffort,
+  parseAgyModelsOutput,
+  parseCliStreamEvent,
+  parseOpenCodeModelsOutput,
+  parsePiModelsOutput,
+} from '../src/core/runner.ts';
 import {
   countDirtySessions,
   hasNewTopicChangesForConsolidate,
   isAutoScheduleDue,
+  isAutoScheduleOverdue,
   isWeeklyConsolidateDue,
+  isWeeklyConsolidateOverdue,
+  lastAutoScheduleSlot,
+  lastWeeklyConsolidateSlot,
   ServerScheduler,
 } from '../src/core/scheduler.ts';
 import { pendingAutoClassifyIds, unclassifiedSessions } from '../src/core/web.ts';
@@ -1620,5 +1632,457 @@ test('auto-classify continuous hardening: skipped links:[] marks reviewed, snaps
     await new Promise<void>((r) => server.close(() => r()));
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('opencode, pi, and dsh runners: detection, model discovery, MCP injection & cleanup, stream/usage/error parsing, and anti-pollution', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-new-runners-'));
+  const fakeBin = join(dir, 'bin');
+  const fakeHome = join(dir, 'home');
+  const dbPath = join(dir, 'idid.db');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(join(fakeHome, '.config', 'opencode'), { recursive: true });
+  mkdirSync(join(fakeHome, '.pi', 'agent'), { recursive: true });
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+
+  for (const bin of ['opencode', 'pi', 'dsh']) {
+    writeFileSync(join(fakeBin, bin), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+  // OpenCode JSONC config with comment + trailing comma
+  writeFileSync(
+    join(fakeHome, '.config', 'opencode', 'opencode.jsonc'),
+    `{\n  // user default\n  "model": "anthropic/claude-sonnet-4-5",\n}\n`,
+  );
+  // Pi settings.json + custom models.json
+  writeFileSync(
+    join(fakeHome, '.pi', 'agent', 'settings.json'),
+    JSON.stringify({ defaultProvider: 'anthropic', defaultModel: 'claude-sonnet-4-6', defaultThinkingLevel: 'high' }),
+  );
+  writeFileSync(
+    join(fakeHome, '.pi', 'agent', 'models.json'),
+    JSON.stringify({
+      providers: {
+        ollama: { models: [{ id: 'qwen2.5-coder:7b', name: 'Qwen Coder', reasoning: false }] },
+      },
+    }),
+  );
+
+  // Temporarily clear XDG_CONFIG_HOME / PI_CODING_AGENT_DIR so defaults read from fakeHome
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+  delete process.env.XDG_CONFIG_HOME;
+  delete process.env.PI_CODING_AGENT_DIR;
+
+  const db = openDatabase(dbPath);
+  t.after(() => {
+    if (prevXdg !== undefined) process.env.XDG_CONFIG_HOME = prevXdg;
+    else delete process.env.XDG_CONFIG_HOME;
+    if (prevPiDir !== undefined) process.env.PI_CODING_AGENT_DIR = prevPiDir;
+    else delete process.env.PI_CODING_AGENT_DIR;
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Detection + config acceptance + default inspection
+  const detected = detectCliRunners({ envPath: fakeBin, home: fakeHome });
+  const oc = detected.find((r) => r.id === 'opencode')!;
+  const pi = detected.find((r) => r.id === 'pi')!;
+  const dsh = detected.find((r) => r.id === 'dsh')!;
+  assert.equal(oc.installed, true);
+  assert.equal(oc.defaultModel, 'anthropic/claude-sonnet-4-5');
+  assert.equal(pi.installed, true);
+  assert.equal(pi.defaultModel, 'anthropic/claude-sonnet-4-6');
+  assert.equal(pi.defaultEffort, 'high');
+  assert.equal(dsh.installed, true);
+  assert.equal(dsh.effortSupported, false);
+  assert.equal(dsh.allowCustomModel, false);
+
+  assert.equal(parseConfig({ privacy: [], runner: { cli: 'opencode' } }).runner?.cli, 'opencode');
+  assert.equal(parseConfig({ privacy: [], runner: { cli: 'pi' } }).runner?.cli, 'pi');
+  assert.equal(parseConfig({ privacy: [], runner: { cli: 'dsh' } }).runner?.cli, 'dsh');
+
+  // 2. Model list parsers for OpenCode & Pi
+  const ocModels = parseOpenCodeModelsOutput(
+    ['Database migration complete.', 'opencode/big-pickle', 'anthropic/claude-sonnet-4-5', 'invalid line'].join('\n'),
+  );
+  assert.deepEqual(
+    ocModels.map((m) => m.id),
+    ['opencode/big-pickle', 'anthropic/claude-sonnet-4-5'],
+  );
+  const piModels = parsePiModelsOutput(
+    [
+      'provider    model                context  max-out  thinking  images',
+      'anthropic   claude-sonnet-4-6    200k     16k      yes       yes',
+      'ollama      qwen2.5-coder:7b     32k      4k       no        no',
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    piModels.map((m) => ({ id: m.id, hasThinking: m.supportedEfforts.length > 0 })),
+    [
+      { id: 'anthropic/claude-sonnet-4-6', hasThinking: true },
+      { id: 'ollama/qwen2.5-coder:7b', hasThinking: false },
+    ],
+  );
+
+  // 3. Stream event parsing (phase, MCP tool prefix normalization, usage/cost, fatal errors)
+  assert.equal(formatMcpToolPhase('idid_link_topics'), '正在保存对话归属…');
+
+  const ocTool = parseCliStreamEvent('opencode', JSON.stringify({ type: 'tool_use', part: { tool: 'idid_list_topics' } }));
+  assert.equal(ocTool.phase, '正在查看已有事情列表…');
+  const ocUsage = parseCliStreamEvent(
+    'opencode',
+    JSON.stringify({
+      type: 'step_finish',
+      part: { tokens: { input: 200, output: 150, reasoning: 50, cache: { read: 1000, write: 20 }, total: 1420 }, cost: 0.012 },
+    }),
+  );
+  assert.deepEqual(ocUsage.usage, {
+    mode: 'add',
+    inputTokens: 200,
+    outputTokens: 200,
+    cacheReadTokens: 1000,
+    cacheWriteTokens: 20,
+    totalTokens: 1420,
+    costUsd: 0.012,
+  });
+  const ocErr = parseCliStreamEvent(
+    'opencode',
+    JSON.stringify({ type: 'error', error: { name: 'APIError', data: { message: 'Model is unavailable.' } } }),
+  );
+  assert.equal(ocErr.fatalError, 'Model is unavailable.');
+
+  const piTool = parseCliStreamEvent('pi', JSON.stringify({ type: 'tool_execution_start', toolName: 'mcp__idid__overview' }));
+  assert.equal(piTool.phase, '正在浏览待整理对话…');
+  const piEnd = parseCliStreamEvent(
+    'pi',
+    JSON.stringify({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Classified 3 sessions.' }],
+        stopReason: 'stop',
+        usage: { input: 500, output: 120, cacheRead: 300, cacheWrite: 0, totalTokens: 920, cost: { total: 0.008 } },
+      },
+    }),
+  );
+  assert.equal(piEnd.phase, 'Classified 3 sessions.');
+  assert.equal(piEnd.usage?.totalTokens, 920);
+  assert.equal(piEnd.usage?.costUsd, 0.008);
+  const piErr = parseCliStreamEvent(
+    'pi',
+    JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: '401 unauthorized' } }),
+  );
+  assert.equal(piErr.fatalError, '401 unauthorized');
+
+  const dshTool = parseCliStreamEvent('dsh', JSON.stringify({ type: 'tool_call', tool: 'mcp__idid__write_annotation' }));
+  assert.equal(dshTool.phase, '正在写入对话小结…');
+  const dshStep = parseCliStreamEvent(
+    'dsh',
+    JSON.stringify({
+      type: 'status',
+      phase: 'step_end',
+      usage: { inputTokens: 800, outputTokens: 250, cacheReadTokens: 400, totalTokens: 1450 },
+    }),
+  );
+  assert.equal(dshStep.usage?.totalTokens, 1450);
+  assert.equal(dshStep.usage?.cacheReadTokens, 400);
+  const dshErr = parseCliStreamEvent(
+    'dsh',
+    JSON.stringify({ type: 'status', phase: 'turn_end', reason: { kind: 'error', error: { code: 'AUTH', message: 'Missing DEEPSEEK_API_KEY' } } }),
+  );
+  assert.equal(dshErr.fatalError, 'Missing DEEPSEEK_API_KEY');
+
+  // 4. Anti-self-pollution: INTERNAL_RUN_MARKER tags internal runs as 'system' for opencode, pi, and dsh
+  const now = Date.now();
+  for (const agent of ['opencode', 'pi', 'dsh'] as const) {
+    const sid = seed(
+      db,
+      `internal-${agent}-1`,
+      [
+        turn(`t-${agent}`, 0, 30, {
+          startedAt: now - 30_000,
+          endedAt: now,
+          inputText: `${INTERNAL_RUN_MARKER}\nauto-classify run`,
+        }),
+      ],
+      { agent },
+    );
+    const row = db.prepare('SELECT kind FROM sessions WHERE id = ?').get(sid) as { kind: string };
+    assert.equal(row.kind, 'system', `${agent} internal run must be classified as system`);
+  }
+
+  // 5. End-to-end spawn verification via HTTP server: MCP injection, stdin prompt, usage aggregation, & temp cleanup
+  const captured: {
+    cli: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    stdin: string;
+    piMcpJson?: Record<string, unknown>;
+    dshPatchText?: string;
+    tempPath?: string;
+  }[] = [];
+
+  const mockSpawn = ((cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => {
+    const cli = cmd.endsWith('opencode') ? 'opencode' : cmd.endsWith('pi') ? 'pi' : 'dsh';
+    const rec: (typeof captured)[number] = { cli, args: [...args], cwd: opts.cwd, env: { ...opts.env }, stdin: '' };
+    if (cli === 'pi') {
+      const mcpPath = join(opts.cwd, '.pi', 'mcp.json');
+      rec.piMcpJson = JSON.parse(readFileSync(mcpPath, 'utf8')) as Record<string, unknown>;
+      rec.tempPath = opts.cwd;
+    } else if (cli === 'dsh') {
+      const patchIdx = args.indexOf('--patch');
+      const patchPath = patchIdx >= 0 ? args[patchIdx + 1]! : '';
+      rec.dshPatchText = readFileSync(patchPath, 'utf8');
+      rec.tempPath = patchPath;
+    }
+    captured.push(rec);
+
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    stdin.on('data', (chunk) => {
+      rec.stdin += String(chunk);
+    });
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+
+    setTimeout(() => {
+      if (cli === 'opencode') {
+        stdout.write(`${JSON.stringify({ type: 'tool_use', part: { tool: 'idid_overview' } })}\n`);
+        stdout.write(`${JSON.stringify({ type: 'step_finish', part: { tokens: { input: 100, output: 50, total: 150 }, cost: 0.002 } })}\n`);
+      } else if (cli === 'pi') {
+        stdout.write(`${JSON.stringify({ type: 'session', version: 3, id: 'p1' })}\n`);
+        stdout.write(`${JSON.stringify({ type: 'tool_execution_start', toolName: 'mcp__idid__link_topics' })}\n`);
+        stdout.write(`${JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'ok' }], usage: { input: 120, output: 40, totalTokens: 160 } } })}\n`);
+      } else {
+        stdout.write(`${JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: opts.cwd })}\n`);
+        stdout.write(`${JSON.stringify({ type: 'tool_call', tool: 'mcp__idid__upsert_topic' })}\n`);
+        stdout.write(`${JSON.stringify({ type: 'status', phase: 'step_end', usage: { inputTokens: 90, outputTokens: 30, totalTokens: 120 } })}\n`);
+        stdout.write(`${JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' }, text: 'done' })}\n`);
+      }
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 15);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: { home: fakeHome, spawnFn: mockSpawn, detectFn: () => detected },
+  });
+  const port = await listenOnSafePort(server);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // Check /api/runners/pi/models returns local default + models.json entries
+    const piModelsRes = await (await fetch(`${base}/api/runners/pi/models`)).json();
+    assert.ok(piModelsRes.models.some((m: { id: string }) => m.id === 'anthropic/claude-sonnet-4-6'));
+    assert.ok(piModelsRes.models.some((m: { id: string }) => m.id === 'ollama/qwen2.5-coder:7b'));
+
+    // Run OpenCode
+    const ocRun = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'opencode', model: 'anthropic/claude-sonnet-4-5', effort: 'high' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${ocRun.job.id}/events`)).text();
+    const ocFinal = (await (await fetch(`${base}/api/jobs/${ocRun.job.id}`)).json()).job;
+    assert.equal(ocFinal.status, 'completed');
+    assert.equal(ocFinal.tokenUsage?.totalTokens, 150);
+
+    // Run Pi
+    const piRun = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'pi', model: 'anthropic/claude-sonnet-4-6', effort: 'medium' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${piRun.job.id}/events`)).text();
+    const piFinal = (await (await fetch(`${base}/api/jobs/${piRun.job.id}`)).json()).job;
+    assert.equal(piFinal.status, 'completed');
+    assert.equal(piFinal.tokenUsage?.totalTokens, 160);
+
+    // Run DSH
+    const dshRun = await (
+      await fetch(`${base}/api/plugins/auto-classify/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'dsh' }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${dshRun.job.id}/events`)).text();
+    const dshFinal = (await (await fetch(`${base}/api/jobs/${dshRun.job.id}`)).json()).job;
+    assert.equal(dshFinal.status, 'completed');
+    assert.equal(dshFinal.tokenUsage?.totalTokens, 120);
+
+    // Verify captured spawn specs & cleanup
+    const [capOc, capPi, capDsh] = captured;
+    assert.ok(capOc!.args.includes('--format') && capOc!.args.includes('json'));
+    assert.ok(capOc!.args.includes('-m') && capOc!.args.includes('anthropic/claude-sonnet-4-5'));
+    assert.ok(capOc!.args.includes('--variant') && capOc!.args.includes('high'));
+    const ocInjected = JSON.parse(capOc!.env.OPENCODE_CONFIG_CONTENT!) as { mcp: { idid: { type: string; command: string[] } } };
+    assert.equal(ocInjected.mcp.idid.type, 'local');
+    assert.ok(ocInjected.mcp.idid.command.includes(dbPath));
+    assert.ok(capOc!.stdin.startsWith(INTERNAL_RUN_MARKER));
+
+    assert.ok(capPi!.args.includes('--no-session') && capPi!.args.includes('--approve'));
+    assert.ok(capPi!.args.includes('--no-extensions') && capPi!.args.includes('builtin:mcp'));
+    assert.ok(capPi!.args.includes('--tools') && capPi!.args.includes('mcp__idid__*'));
+    assert.ok(capPi!.args.includes('--thinking') && capPi!.args.includes('medium'));
+    assert.equal(
+      ((capPi!.piMcpJson as { mcpServers: { idid: { exposure: string } } }).mcpServers.idid.exposure),
+      'direct',
+    );
+    assert.ok(capPi!.stdin.startsWith(INTERNAL_RUN_MARKER));
+    assert.equal(existsSync(capPi!.tempPath!), false, 'Pi temp workdir must be cleaned up on close');
+
+    assert.ok(capDsh!.args.includes('--profile') && capDsh!.args.includes('headless'));
+    assert.ok(capDsh!.args.includes('--json') && capDsh!.args.includes('--approval-policy'));
+    assert.ok(capDsh!.dshPatchText!.includes('@deepseek-ai/dsh-mcp-client'));
+    assert.ok(capDsh!.dshPatchText!.includes(JSON.stringify(dbPath)));
+    assert.ok(capDsh!.stdin.startsWith(INTERNAL_RUN_MARKER));
+    assert.equal(existsSync(capDsh!.tempPath!), false, 'DSH temp patch file must be cleaned up on close');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('desktop startup catch-up: overdue schedule slots, persisted state, disabled no-op, 0-token gate, and /api/health', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-desktop-catchup-'));
+  const dbPath = join(dir, 'idid.db');
+  const statePath = join(dir, 'scheduler-state.json');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  mkdirSync(join(skillsDir, 'topic-consolidate'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nclassify\n');
+  writeFileSync(join(skillsDir, 'topic-consolidate', 'SKILL.md'), '---\nname: topic-consolidate\n---\nconsolidate\n');
+
+  const db = openDatabase(dbPath);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Pure timezone-aware overdue slot math (Asia/Shanghai = UTC+8)
+  // Mon 2026-06-15 09:30 Asia/Shanghai = 2026-06-15T01:30:00Z
+  const monMorning = Date.UTC(2026, 5, 15, 1, 30, 0);
+  // Previous daily_22 slot = Sun 2026-06-14 22:00 Asia/Shanghai = 2026-06-14T14:00:00Z
+  const sun22 = Date.UTC(2026, 5, 14, 14, 0, 0);
+  // Previous weekly_fri_18 slot = Fri 2026-06-12 18:00 Asia/Shanghai = 2026-06-12T10:00:00Z
+  const fri18 = Date.UTC(2026, 5, 12, 10, 0, 0);
+  // Previous Sunday 20:00 consolidate slot = Sun 2026-06-14 20:00 Asia/Shanghai = 2026-06-14T12:00:00Z
+  const sun20 = Date.UTC(2026, 5, 14, 12, 0, 0);
+
+  assert.equal(lastAutoScheduleSlot('off', monMorning, 'Asia/Shanghai'), null);
+  assert.equal(lastAutoScheduleSlot('daily_22', monMorning, 'Asia/Shanghai'), sun22);
+  assert.equal(lastAutoScheduleSlot('weekly_fri_18', monMorning, 'Asia/Shanghai'), fri18);
+  assert.equal(lastWeeklyConsolidateSlot(monMorning, 'Asia/Shanghai'), sun20);
+
+  assert.equal(isAutoScheduleOverdue('off', monMorning, null, 'Asia/Shanghai'), false);
+  assert.equal(isAutoScheduleOverdue('daily_22', monMorning, sun22 - 60_000, 'Asia/Shanghai'), true);
+  assert.equal(isAutoScheduleOverdue('daily_22', monMorning, sun22 + 60_000, 'Asia/Shanghai'), false);
+  assert.equal(isAutoScheduleOverdue('weekly_fri_18', monMorning, fri18 - 60_000, 'Asia/Shanghai'), true);
+  assert.equal(isAutoScheduleOverdue('weekly_fri_18', monMorning, fri18 + 60_000, 'Asia/Shanghai'), false);
+  assert.equal(isWeeklyConsolidateOverdue(false, monMorning, null, 'Asia/Shanghai'), false);
+  assert.equal(isWeeklyConsolidateOverdue(true, monMorning, sun20 - 60_000, 'Asia/Shanghai'), true);
+  assert.equal(isWeeklyConsolidateOverdue(true, monMorning, sun20 + 60_000, 'Asia/Shanghai'), false);
+
+  // 2. Startup catch-up behavior with disabled schedule vs overdue enabled schedule + persisted state
+  seedSession(db, 'desktop-s1', monMorning - 3600_000, 'https://github.com/demo/app');
+
+  let syncCalls = 0;
+  const startedPlugins: string[] = [];
+  const fakeJobs = {
+    hasConflict: () => false,
+    runningJob: () => undefined,
+    start(opts: { pluginId: string }) {
+      startedPlugins.push(opts.pluginId);
+      return { id: `job-${startedPlugins.length}` };
+    },
+  };
+
+  let cfg = parseConfig({
+    privacy: [],
+    schedule: { syncEnabled: true, localSyncMinutes: 5, remoteSyncMinutes: 20, autoClassify: 'off', weeklyConsolidate: false },
+  });
+
+  const makeScheduler = () =>
+    new ServerScheduler({
+      db,
+      timezone: 'Asia/Shanghai',
+      getConfig: () => cfg,
+      listPlugins: () => listPlugins({ skillsDir, userPluginsDir: join(dir, 'none') }),
+      runSync: async () => {
+        syncCalls += 1;
+      },
+      isSyncing: () => false,
+      jobs: fakeJobs as unknown as import('../src/core/runner.ts').JobManager,
+      statePath,
+    });
+
+  // Case A: schedules OFF -> only syncs, starts ZERO AI jobs
+  const sOff = makeScheduler();
+  const resOff = await sOff.runStartupCatchUp({ nowMs: monMorning });
+  assert.deepEqual(resOff, { synced: true, triggeredAutoClassify: false, triggeredWeeklyConsolidate: false });
+  assert.equal(syncCalls, 1);
+  assert.deepEqual(startedPlugins, []);
+
+  // Case B: daily_22 enabled & overdue + dirty session -> catches up ONCE and persists state
+  cfg = parseConfig({
+    privacy: [],
+    schedule: { syncEnabled: true, localSyncMinutes: 5, remoteSyncMinutes: 20, autoClassify: 'daily_22', weeklyConsolidate: false },
+  });
+  const sDue = makeScheduler();
+  const resDue = await sDue.runStartupCatchUp({ nowMs: monMorning });
+  assert.equal(resDue.synced, true);
+  assert.equal(resDue.triggeredAutoClassify, true);
+  assert.equal(resDue.triggeredWeeklyConsolidate, false);
+  assert.deepEqual(startedPlugins, ['auto-classify']);
+  assert.equal(existsSync(statePath), true);
+
+  // Case C: Restarting app 30 minutes later reloads persisted state -> does NOT re-trigger
+  const sReloaded = makeScheduler();
+  const resReloaded = await sReloaded.runStartupCatchUp({ nowMs: monMorning + 30 * 60_000 });
+  assert.equal(resReloaded.triggeredAutoClassify, false);
+  assert.deepEqual(startedPlugins, ['auto-classify']);
+
+  // Case D: weeklyConsolidate enabled & overdue + new topic activity -> triggers once
+  const topic = upsertTopic(db, { name: 'Desktop App', source: 'user' });
+  setTopicLinks(db, {
+    sessions: [{ sessionId: 'claude-code:desktop-s1', links: [{ topicId: topic.id }] }],
+    source: 'user',
+    engine: 'test',
+  });
+  cfg = parseConfig({
+    privacy: [],
+    schedule: { syncEnabled: true, localSyncMinutes: 5, remoteSyncMinutes: 20, autoClassify: 'off', weeklyConsolidate: true },
+  });
+  const sWeekly = makeScheduler();
+  const resWeekly = await sWeekly.runStartupCatchUp({ nowMs: monMorning + 60 * 60_000 });
+  assert.equal(resWeekly.triggeredWeeklyConsolidate, true);
+  assert.deepEqual(startedPlugins, ['auto-classify', 'topic-consolidate']);
+
+  // 3. GET /api/health returns { ok: true }
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+  });
+  const port = await listenOnSafePort(server);
+  try {
+    const health = await (await fetch(`http://127.0.0.1:${port}/api/health`)).json();
+    assert.equal(health.ok, true);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
   }
 });

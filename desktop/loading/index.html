@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>idid</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --card: #f8f9fa;
+        --border: rgba(24, 24, 27, 0.12);
+        --ink: #18181b;
+        --ink-2: #52525b;
+        --accent: #2563eb;
+        --danger: #dc2626;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #141417;
+          --card: #1c1c21;
+          --border: rgba(255, 255, 255, 0.12);
+          --ink: #f4f4f6;
+          --ink-2: #a1a1aa;
+          --accent: #60a5fa;
+          --danger: #f87171;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .wrap {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        max-width: 460px;
+        padding: 32px;
+        text-align: center;
+      }
+      .mark {
+        width: 56px;
+        height: 56px;
+      }
+      .title {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+        margin: 0;
+      }
+      .sub {
+        font-size: 13px;
+        color: var(--ink-2);
+        margin: 0;
+        line-height: 1.55;
+      }
+      .bar {
+        width: 140px;
+        height: 3px;
+        border-radius: 99px;
+        background: var(--border);
+        overflow: hidden;
+        position: relative;
+      }
+      .bar::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        width: 48%;
+        border-radius: 99px;
+        background: var(--accent);
+        animation: slide 1.15s ease-in-out infinite;
+      }
+      @keyframes slide {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(220%); }
+      }
+      .error-box {
+        display: none;
+        width: 100%;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        text-align: left;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--danger);
+        word-break: break-word;
+        white-space: pre-wrap;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .retry-btn {
+        display: none;
+        padding: 7px 16px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--ink);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .retry-btn:hover {
+        border-color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <svg class="mark" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <rect x="0.5" y="0.5" width="31" height="31" rx="7.8" fill="var(--card)" stroke="var(--border)" stroke-width="0.8" />
+        <circle cx="9.8" cy="9.4" r="2.1" fill="var(--ink)" />
+        <rect x="7.9" y="14.1" width="3.8" height="10.0" rx="1.9" fill="var(--ink)" />
+        <circle cx="19.8" cy="9.4" r="2.1" fill="var(--accent)" />
+        <circle cx="19.8" cy="19.1" r="3.8" stroke="var(--accent)" stroke-width="2.4" />
+      </svg>
+      <h1 id="status-title" class="title">Starting idid…</h1>
+      <p id="status-sub" class="sub">Launching the local engine on 127.0.0.1. Your data stays on this device.</p>
+      <div id="spinner" class="bar"></div>
+      <div id="error-box" class="error-box"></div>
+      <button id="retry-btn" class="retry-btn" type="button" onclick="window.location.reload()">Close &amp; reopen to retry</button>
+    </main>
+    <script>
+      (function () {
+        var isZh = (navigator.language || '').toLowerCase().startsWith('zh');
+        var titleEl = document.getElementById('status-title');
+        var subEl = document.getElementById('status-sub');
+        var spinnerEl = document.getElementById('spinner');
+        var errorEl = document.getElementById('error-box');
+        if (isZh) {
+          titleEl.textContent = '正在启动 idid…';
+          subEl.textContent = '正在本地 127.0.0.1 启动服务，所有数据仅留在你的设备。';
+        }
+        window.__ididShowError = function (msg) {
+          spinnerEl.style.display = 'none';
+          titleEl.textContent = isZh ? 'idid 本地服务启动失败' : 'Could not start idid local server';
+          subEl.textContent = isZh
+            ? '请关闭窗口后重试；也可以在终端运行 npx useidid 查看完整日志。'
+            : 'Close and reopen the app to retry, or run "npx useidid" in a terminal for full logs.';
+          errorEl.textContent = String(msg || 'Unknown startup error');
+          errorEl.style.display = 'block';
+        };
+      })();
+    </script>
+  </body>
+</html>

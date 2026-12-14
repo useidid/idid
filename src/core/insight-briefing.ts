@@ -1,8 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { ScopeConfig } from '../config.ts';
 import { canonicalRepo } from '../repo.ts';
 import { all, get } from '../schema.ts';
+import { createScopeResolver } from '../scope.ts';
 import { formatLocal, parseTime } from '../time.ts';
-import type { Ms, OutcomeState, TurnStatus } from '../types.ts';
+import type { Ms, OutcomeState, ScopeFilter, TurnStatus } from '../types.ts';
 import { DEFAULT_MAX_IDLE_GAP_MINUTES, agentTimeBySession } from './agent-time.ts';
 import { stats } from './stats.ts';
 import { listTopicsCatalog } from './write.ts';
@@ -45,7 +47,11 @@ function cleanSnippet(raw: string | null | undefined, maxLen: number): string {
 function focusBySessionInWindow(db: DatabaseSync, from: Ms, to: Ms, gapMinutes = 10): Map<string, number> {
   const actions = all<{ ts: Ms; sessionId: string }>(
     db,
-    `SELECT ts, session_id AS sessionId FROM human_actions WHERE ts >= ? AND ts < ? ORDER BY ts`,
+    `SELECT h.ts, h.session_id AS sessionId
+       FROM human_actions h
+       JOIN sessions s ON s.id = h.session_id
+      WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
+      ORDER BY h.ts`,
     from,
     to,
   );
@@ -240,6 +246,8 @@ export function buildInsightBriefing(
     toMs?: Ms;
     timezone?: string;
     lang?: 'zh' | 'en';
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
     now?: Ms;
   },
 ): InsightBriefingResult {
@@ -261,8 +269,12 @@ export function buildInsightBriefing(
 
   const periodStart = opts.from ?? formatLocal(fromMs, tz).slice(0, 10);
   const periodEnd = opts.to ?? formatLocal(toMs, tz).slice(0, 10);
+  const scopeFilter: ScopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const allowedSet = resolver ? resolver.matchingSessionIdSet(scopeFilter) : null;
 
-  const st = stats(db, { from: fromMs, to: toMs, timezone: tz });
+  const st = stats(db, { from: fromMs, to: toMs, timezone: tz, sessionIds: allowedIds });
 
   // 24h rhythm summary with strict 00:00–05:00 late-night aggregation
   const lateHours = st.byHour.filter((h) => h.hour >= 0 && h.hour < 5);
@@ -293,12 +305,18 @@ export function buildInsightBriefing(
 
   // Top 10 active/stalled topics with existing progress archive
   const catalog = listTopicsCatalog(db, { recentLimit: 2 })
-    .filter((t) => t.status === 'active' || t.status === 'stalled' || (t.lastActiveAt !== null && t.lastActiveAt >= fromMs!))
+    .filter((t) => {
+      if (resolver) {
+        const eff = resolver.resolveTopic(t.id).effectiveScope;
+        if (eff !== null && eff !== scopeFilter) return false;
+      }
+      return t.status === 'active' || t.status === 'stalled' || (t.lastActiveAt !== null && t.lastActiveAt >= fromMs!);
+    })
     .sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || b.sessions - a.sessions)
     .slice(0, 10);
 
   // Gather main sessions active in [fromMs, toMs) for lens-specific candidate ranking
-  const rawSessions = all<{
+  const rawSessionsAll = all<{
     id: string;
     title: string | null;
     agent: string;
@@ -336,11 +354,12 @@ export function buildInsightBriefing(
             (SELECT SUBSTR(input_text, 1, 90) FROM turns t0
               WHERE t0.session_id = s.id AND t0.initiator = 'human' ORDER BY t0.idx ASC LIMIT 1) AS firstInput
        FROM bounds b
-       JOIN sessions s ON s.id = b.session_id AND s.kind = 'main'
+       JOIN sessions s ON s.id = b.session_id AND s.kind = 'main' AND s.ignored = 0
        JOIN turns last_t ON last_t.session_id = s.id AND last_t.idx = b.last_idx`,
     fromMs,
     toMs,
   );
+  const rawSessions = allowedSet ? rawSessionsAll.filter((r) => allowedSet.has(r.id)) : rawSessionsAll;
 
   const sessionIds = rawSessions.map((r) => r.id);
   const idsJson = JSON.stringify(sessionIds);
@@ -460,6 +479,11 @@ export function buildInsightBriefing(
   const lines: string[] = [];
   if (isEn) {
     lines.push(`## Pre-packed Layer-1 Briefing (Authoritative Local SQLite Snapshot)`);
+    if (scopeFilter !== 'all') {
+      lines.push(
+        `- **Scope**: \`${scopeFilter}\` ONLY — all numbers and sessions below are strictly filtered to ${scopeFilter}. Pass \`scope: "${scopeFilter}"\` to \`write_insight\` and any drill-down MCP calls.`,
+      );
+    }
     lines.push(
       `- **Period**: \`${periodStart}\` to \`${periodEnd}\` (tz: \`${tz}\`) — pass these exact \`periodStart\` / \`periodEnd\` to \`write_insight\`.`,
     );
@@ -471,6 +495,12 @@ export function buildInsightBriefing(
     );
   } else {
     lines.push(`## 第一层大局简报（本地数据库直出精确统计，无需再调 stats / list_topics / overview）`);
+    if (scopeFilter !== 'all') {
+      const label = scopeFilter === 'work' ? '仅工作会话' : '仅个人会话';
+      lines.push(
+        `- **分析范围**：\`${scopeFilter}\`（${label}）——下方全部数据与候选会话均已严格过滤；调用 \`write_insight\` 或下钻 MCP 工具时请务必传入 \`scope: "${scopeFilter}"\`。`,
+      );
+    }
     lines.push(
       `- **分析周期**：\`${periodStart}\` 至 \`${periodEnd}\`（时区 \`${tz}\`）——调用 \`write_insight\` 时请直接使用这两个 \`periodStart\` / \`periodEnd\`。`,
     );

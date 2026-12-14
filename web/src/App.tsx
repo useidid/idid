@@ -7,6 +7,7 @@ import type {
   PromptPlugin,
   RunBatchMode,
   RunnerJob,
+  ScopeFilter,
   StopMode,
   SyncProgressState,
   SyncTaskState,
@@ -38,6 +39,17 @@ import type { UrlState } from './router.ts';
 const THEME_KEY = 'idid_theme_v1';
 const SIDEBAR_KEY = 'idid_sidebar_collapsed_v1';
 const GAP_KEY = 'idid_focus_gap_v1';
+const WORK_SCOPE_KEY = 'idid_work_scope_v1';
+
+function loadWorkScope(): ScopeFilter {
+  try {
+    const saved = localStorage.getItem(WORK_SCOPE_KEY);
+    if (saved === 'work' || saved === 'personal' || saved === 'all') return saved;
+  } catch {
+    // ignore
+  }
+  return 'all';
+}
 
 function loadTheme(): 'light' | 'dark' {
   try {
@@ -79,6 +91,8 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadSidebarCollapsed);
   const [sideDrawerOpen, setSideDrawerOpen] = useState(false);
   const [gap, setGap] = useState<number>(loadGap);
+  const [workScope, setWorkScope] = useState<ScopeFilter>(loadWorkScope);
+  const [hasScopeConfig, setHasScopeConfig] = useState<boolean>(false);
 
   const [route, setRoute] = useState<SpaceRoute>(init.route);
   const [reviewTab, setReviewTab] = useState<ReviewTab>(init.reviewTab);
@@ -286,6 +300,15 @@ export function App() {
     }
   }, []);
 
+  const updateWorkScope = useCallback((next: ScopeFilter) => {
+    setWorkScope(next);
+    try {
+      localStorage.setItem(WORK_SCOPE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 2600);
@@ -296,7 +319,7 @@ export function App() {
   const loadShellData = useCallback(async () => {
     try {
       const [topicRes, plugRes, unclassRes, runnersRes] = await Promise.all([
-        api.topics(),
+        api.topics(workScope),
         api.plugins(),
         api.unclassified({ days: 7, limit: 1 }),
         api.runners(),
@@ -306,6 +329,11 @@ export function App() {
       setPlugins(plugRes.plugins);
       setUnclassifiedCount(unclassRes.total);
       setDemoMode(Boolean(runnersRes.demoMode));
+      const scopeEnabled = Boolean(runnersRes.hasScopeConfig);
+      setHasScopeConfig(scopeEnabled);
+      if (!scopeEnabled && workScope !== 'all') {
+        updateWorkScope('all');
+      }
       if (typeof runnersRes.totalSessions === 'number') setTotalSessions(runnersRes.totalSessions);
       if (typeof runnersRes.classifiedSessions === 'number') setClassifiedSessions(runnersRes.classifiedSessions);
       if (runnersRes.syncState) setSyncState(runnersRes.syncState);
@@ -325,7 +353,7 @@ export function App() {
     } catch {
       // handled on active pages
     }
-  }, []);
+  }, [workScope, updateWorkScope]);
 
   useEffect(() => {
     void loadShellData();
@@ -498,7 +526,11 @@ export function App() {
   const handleCreateTopic = async (name: string, parentId: string | null) => {
     if (guardDemoWrite()) return;
     try {
-      const res = await api.createTopic({ name, parentId });
+      const res = await api.createTopic({
+        name,
+        parentId,
+        ...(!parentId && workScope !== 'all' ? { scope: workScope } : {}),
+      });
       bump();
       navigate({ route: 'topic', topicId: res.topic.id, sessionId: null, highlightTurnId: null });
       showToast(bi(`已新建「${res.topic.name}」`, `Created "${res.topic.name}"`));
@@ -527,6 +559,7 @@ export function App() {
       topicId?: string;
       topicName?: string;
       force?: boolean;
+      scope?: ScopeFilter;
       model?: string | null;
       effort?: string | null;
       mode?: RunBatchMode;
@@ -565,7 +598,7 @@ export function App() {
 
   const handleConfirmCopy = async (
     pluginId: string,
-    opts: { from?: string; to?: string; topicId?: string; topicName?: string; force?: boolean },
+    opts: { from?: string; to?: string; topicId?: string; topicName?: string; force?: boolean; scope?: ScopeFilter },
   ) => {
     try {
       const res = await api.runPlugin(pluginId, { ...opts, lang });
@@ -802,6 +835,7 @@ export function App() {
           {route === 'today' && (
             <TodayPage
               gap={gap}
+              workScope={workScope}
               refreshKey={refreshKey}
               flatTopics={flatTopics}
               demoMode={demoMode}
@@ -850,6 +884,7 @@ export function App() {
               groupBy={reviewGroupBy}
               groupByPinned={reviewGroupByPinned}
               agentFilter={agentFilter}
+              workScope={workScope}
               gap={gap}
               refreshKey={refreshKey}
               onTabChange={(nextTab) => navigate({ route: 'review', reviewTab: nextTab, sessionId: null, highlightTurnId: null })}
@@ -876,6 +911,7 @@ export function App() {
           {route === 'reports' && (
             <ReportsPage
               refreshKey={refreshKey}
+              workScope={workScope}
               demoMode={demoMode}
               defaultPreset={
                 reviewTab === 'day' ? 'today' : reviewTab === 'month' ? 'this_month' : 'this_week'
@@ -889,6 +925,7 @@ export function App() {
           {route === 'me' && (
             <AboutMePage
               gap={gap}
+              workScope={workScope}
               refreshKey={refreshKey}
               onFilterAgentInReview={goAgentReview}
               onJumpDayInReview={goDayInReview}
@@ -912,6 +949,7 @@ export function App() {
           {route === 'topic' && activeTopicId && (
             <TopicDetailPage
               topicId={activeTopicId}
+              workScope={workScope}
               refreshKey={refreshKey}
               allTopics={flatTopics}
               demoMode={demoMode}
@@ -960,6 +998,8 @@ export function App() {
         request={pendingRun}
         plugins={plugins}
         runningJobs={runningJobs}
+        workScope={workScope}
+        hasScopeConfig={hasScopeConfig}
         syncing={anySyncRunning}
         lastSyncAt={lastSyncAt}
         onSyncNow={handleTriggerSync}
@@ -972,11 +1012,18 @@ export function App() {
       <SettingsModal
         open={settingsOpen}
         gap={gap}
+        workScope={workScope}
+        hasScopeConfig={hasScopeConfig}
         refreshKey={refreshKey}
         syncing={anySyncRunning}
         demoMode={demoMode}
         onChangeGap={updateGap}
+        onChangeWorkScope={updateWorkScope}
         onTriggerSync={() => void handleTriggerSync()}
+        onRequestConsolidate={() => {
+          setSettingsOpen(false);
+          requestRun({ pluginId: 'topic-consolidate' });
+        }}
         onClose={() => setSettingsOpen(false)}
         onDataChanged={bump}
         onToast={showToast}
@@ -990,6 +1037,8 @@ export function App() {
         anchorMs={shareState.anchorMs}
         customLabel={shareState.label}
         gap={gap}
+        workScope={workScope}
+        hasScopeConfig={hasScopeConfig}
         onClose={() => setShareState((s) => ({ ...s, open: false }))}
         onToast={showToast}
       />
@@ -997,6 +1046,7 @@ export function App() {
       {/* Cmd+K Spotlight Search */}
       <CommandSearch
         open={searchOpen}
+        workScope={workScope}
         onClose={() => setSearchOpen(false)}
         onSelectTopic={(tid) => {
           navigate({ route: 'topic', topicId: tid, sessionId: null, highlightTurnId: null });

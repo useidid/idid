@@ -5,6 +5,8 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Eye,
+  EyeOff,
   Maximize2,
   Minimize2,
   Wrench,
@@ -17,7 +19,7 @@ import {
   shortProject,
   stripMarkdown,
 } from '../api.ts';
-import type { CalendarSessionItem, ReadMode, SessionReadResponse, Topic } from '../api.ts';
+import type { CalendarSessionItem, ReadMode, SessionReadResponse, Topic, WorkScope } from '../api.ts';
 import { buildSessionHandoff } from '../handoff.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentMark, getAgentMeta } from './AgentBadge.tsx';
@@ -255,6 +257,8 @@ export function SessionDrawer({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
+  const [savingScope, setSavingScope] = useState(false);
+  const [savingIgnore, setSavingIgnore] = useState(false);
   const highlightRef = useRef<HTMLDivElement | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
 
@@ -350,6 +354,92 @@ export function SessionDrawer({
       setData(refreshed);
     } catch {
       // ignore
+    }
+  };
+
+  const handleScopeChange = async (val: string) => {
+    if (!sessionId || savingScope) return;
+    if (demoMode) {
+      onToast(
+        bi(
+          'Demo 演示模式仅用于预览，运行 npx useidid（或 idid）即可在真实数据上使用',
+          'Demo mode is read-only. Run "npx useidid" (or "idid") to use this on your own sessions.',
+        ),
+      );
+      return;
+    }
+    const nextScope: WorkScope | null = val === 'work' || val === 'personal' ? val : null;
+    setSavingScope(true);
+    try {
+      await api.setSessionScope(sessionId, nextScope);
+      const refreshed = await api.session(sessionId, readMode);
+      setData(refreshed);
+      onDataChanged?.();
+      onToast(
+        nextScope === 'work'
+          ? bi('已将本场对话标记为「工作」', 'Marked session as Work')
+          : nextScope === 'personal'
+            ? bi('已将本场对话标记为「个人」', 'Marked session as Personal')
+            : bi('已恢复自动判定本场对话归属', 'Reset session scope to Auto'),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSavingScope(false);
+    }
+  };
+
+  const scopeOriginTitle = (() => {
+    const rs = data?.session.resolvedScope;
+    if (!rs || !rs.scope || rs.origin === 'none') {
+      return bi('标记本场对话为工作或个人', 'Mark this session as Work or Personal');
+    }
+    const label = rs.scope === 'personal' ? bi('个人', 'Personal') : bi('工作', 'Work');
+    if (rs.origin === 'manual') return bi(`当前：${label}（手动指定）`, `Current: ${label} (manual)`);
+    if (rs.origin === 'topic') {
+      return bi(
+        `当前：${label}（来自事情「${rs.reason ?? ''}」）`,
+        `Current: ${label} (from topic "${rs.reason ?? ''}")`,
+      );
+    }
+    if (rs.origin === 'rule_repo' || rs.origin === 'rule_cwd' || rs.origin === 'rule_host') {
+      return bi(
+        `当前：${label}（命中规则 ${rs.reason ?? ''}）`,
+        `Current: ${label} (matched rule ${rs.reason ?? ''})`,
+      );
+    }
+    return bi(`当前：${label}（跟随默认设置）`, `Current: ${label} (default setting)`);
+  })();
+
+  const handleToggleIgnore = async (nextIgnored: boolean) => {
+    if (!sessionId || savingIgnore) return;
+    if (demoMode) {
+      onToast(
+        bi(
+          'Demo 演示模式仅用于预览，运行 npx useidid（或 idid）即可在真实数据上使用',
+          'Demo mode is read-only. Run "npx useidid" (or "idid") to use this on your own sessions.',
+        ),
+      );
+      return;
+    }
+    setSavingIgnore(true);
+    try {
+      await api.setSessionIgnore(sessionId, nextIgnored);
+      const refreshed = await api.session(sessionId, readMode);
+      setData(refreshed);
+      onDataChanged?.();
+      onToast(
+        nextIgnored
+          ? bi(
+              '已忽略此对话，随时可在「设置 → 隐私与分组」中恢复',
+              'Session ignored — restore anytime in Settings → Privacy & Scope',
+            )
+          : bi('已恢复显示此对话', 'Session restored'),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSavingIgnore(false);
     }
   };
 
@@ -523,6 +613,41 @@ export function SessionDrawer({
               </div>
 
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                {data && (
+                  <button
+                    type="button"
+                    data-testid="session-ignore-btn"
+                    className={data.session.ignored ? 'mac-btn' : 'mac-btn-ghost'}
+                    disabled={savingIgnore}
+                    onClick={() => void handleToggleIgnore(!data.session.ignored)}
+                    title={
+                      data.session.ignored
+                        ? bi('恢复在总览、统计与报告中显示此对话', 'Restore this session to views, stats, and reports')
+                        : bi('从总览、统计与报告中隐藏此对话（不删除原文件，随时可恢复）', 'Hide from views, stats, and reports (reversible anytime)')
+                    }
+                    style={{
+                      height: 26,
+                      padding: '0 8px',
+                      fontSize: 11.5,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      color: data.session.ignored ? 'var(--c-green)' : 'var(--ink-3)',
+                    }}
+                  >
+                    {data.session.ignored ? (
+                      <>
+                        <Eye size={13} strokeWidth={1.6} />
+                        <span>{bi('恢复显示', 'Restore')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff size={13} strokeWidth={1.6} />
+                        <span>{bi('忽略此对话', 'Ignore')}</span>
+                      </>
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="mac-icon-btn desk-only"
@@ -551,9 +676,9 @@ export function SessionDrawer({
                 gap: 8,
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <MacSelect
-                  style={{ height: 28, maxWidth: 260, minWidth: 150 }}
+                  style={{ height: 28, maxWidth: 240, minWidth: 140 }}
                   menuMinWidth={220}
                   value={currentTopicId}
                   onChange={(val) => void handleAssign(val)}
@@ -561,6 +686,29 @@ export function SessionDrawer({
                   options={[
                     { value: '', label: bi('未归类', 'Unclassified') },
                     ...allTopics.map((t) => ({ value: t.id, label: topicOptionLabel(t) })),
+                  ]}
+                />
+                <MacSelect
+                  style={{ height: 28, fontSize: 12 }}
+                  menuMinWidth={132}
+                  disabled={!data || savingScope}
+                  value={data?.session.manualScope ?? ''}
+                  onChange={(val) => void handleScopeChange(val)}
+                  ariaLabel={bi('工作或个人归属', 'Work or Personal scope')}
+                  title={scopeOriginTitle}
+                  options={[
+                    {
+                      value: '',
+                      label:
+                        data?.session.resolvedScope?.scope && data.session.resolvedScope.origin !== 'manual'
+                          ? bi(
+                              `自动（${data.session.resolvedScope.scope === 'personal' ? '个人' : '工作'}）`,
+                              `Auto (${data.session.resolvedScope.scope === 'personal' ? 'Personal' : 'Work'})`,
+                            )
+                          : bi('自动', 'Auto'),
+                    },
+                    { value: 'work', label: bi('工作', 'Work') },
+                    { value: 'personal', label: bi('个人', 'Personal') },
                   ]}
                 />
                 {isLockedByUser && (

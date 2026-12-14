@@ -11,9 +11,12 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { ididHome, isEphemeralNpxPath, isNodeModulesPath } from '../config.ts';
+import type { ScopeConfig } from '../config.ts';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { InputError } from '../errors.ts';
+import { createScopeResolver } from '../scope.ts';
+import type { ScopeFilter } from '../types.ts';
 import { buildInsightBriefing, isInsightBriefingPlugin } from './insight-briefing.ts';
 
 export interface PromptPlugin {
@@ -170,6 +173,8 @@ export function preparePluginRun(
     timezone?: string;
     lang?: 'zh' | 'en';
     force?: boolean;
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
   } = {},
 ): PluginRunResult {
   const plugin = plugins.find((p) => p.id === id);
@@ -193,12 +198,37 @@ export function preparePluginRun(
         : `时间范围：${params.from ?? '不限'} 至 ${params.to ?? '当前'}`,
     );
   }
+  const activeScope: ScopeFilter = params.scope ?? 'all';
   if (plugin.id === 'weekly-report' && (params.from || params.to)) {
     const reportKind = resolveReportKind(params.from, params.to);
     contextLines.push(
       isEn
-        ? `Report kind: ${reportKind} (pass exact kind: "${reportKind}", periodStart: "${params.from ?? ''}", periodEnd: "${params.to ?? ''}" to write_insight)`
-        : `报告类型：${reportKind}（调用 write_insight 时请严格传入 kind: "${reportKind}"、periodStart: "${params.from ?? ''}"、periodEnd: "${params.to ?? ''}"）`,
+        ? `Report kind: ${reportKind} (pass exact kind: "${reportKind}", periodStart: "${params.from ?? ''}", periodEnd: "${params.to ?? ''}", scope: "${activeScope}" to write_insight)`
+        : `报告类型：${reportKind}（调用 write_insight 时请严格传入 kind: "${reportKind}"、periodStart: "${params.from ?? ''}"、periodEnd: "${params.to ?? ''}"、scope: "${activeScope}"）`,
+    );
+  }
+  if (activeScope !== 'all' && (plugin.id === 'weekly-report' || isInsightBriefingPlugin(plugin.id))) {
+    const zhLabel = activeScope === 'work' ? '仅工作会话' : '仅个人会话';
+    contextLines.push(
+      isEn
+        ? `Scope filter: ${activeScope} ONLY. Pass scope: "${activeScope}" to every stats, overview, read_human_inputs, list_topics, list_insights, and write_insight call. Do not include out-of-scope sessions.`
+        : `内容范围：${zhLabel}（scope: "${activeScope}"）。调用 stats、overview、read_human_inputs、list_topics、list_insights 和 write_insight 时务必传入 scope: "${activeScope}"，严禁混入范围外的对话。`,
+    );
+  }
+  const scopeSeparationEnabled = params.db
+    ? createScopeResolver(params.db, params.scopeConfig).hasScopeConfig
+    : params.scopeConfig?.enabled === true;
+  if (plugin.id === 'auto-classify' && scopeSeparationEnabled) {
+    contextLines.push(
+      isEn
+        ? 'Work/Personal separation is enabled: every concrete topic must have an explicit scope ("work" or "personal") via upsert_topic — a mixed parent bucket (e.g. Dev Tooling) may stay neutral (scope: null), but every child topic under it must be explicitly tagged "work" or "personal" so no subtree falls through the cracks (strictly preserve source === "user"). Keep casual/personal chats (shopping, travel, movies, life chit-chat) out of work domains and leave one-off casual chats unlinked (links: []) so they naturally land in personal. Only set ignore: true in link_topics for unmistakable empty/broken 1-turn noise or 10-second single-flag lookups.'
+        : '当前已开启「工作 / 个人」区分：调用 upsert_topic 新建事情时，每个具体/子事情都必须明确标上 scope: "work" 或 "personal"（像「AI 工具与开发环境」这类混杂父大类可以留空，但下面的每个子事情必须逐个标清 work 或 personal，不要整棵子树都留空；严禁覆盖 source === "user" 的手动设定）。挑商品、查攻略、聊电影、生活闲聊等摸鱼/个人探索对话不要塞进工作大类，一次性闲聊也不用单独建事情（传 links: [] 即可自然落入个人）。仅对非常确定的 1 轮报错秒退/空回复或 10 秒查单条参数的纯杂音才在 link_topics 传 ignore: true，务必极度克制。',
+    );
+  } else if (plugin.id === 'topic-consolidate' && scopeSeparationEnabled) {
+    contextLines.push(
+      isEn
+        ? 'Work/Personal separation is enabled: audit existing topics (source !== "user") and eliminate unscoped leaf topics — mixed parent domains (e.g. Dev Tooling) may stay neutral (scope: null), but every child topic under them must be explicitly tagged scope: "work" or "personal" via upsert_topic based on topic name, repos, and linked sessions (strictly preserve source === "user"). Split mixed work/personal subtopics into matching domains and never merge across opposite scopes.'
+        : '当前已开启「工作 / 个人」区分：整理全部事情时，请过一遍尚未标归属的历史事情（source !== "user"），批量补标 scope: "work" 或 "personal"；遇到「AI 工具与开发环境」这类混杂大类，父大类可以保持中性，但下面的每个子事情都必须明确标上 work 或 personal（或按主体直接归到一侧），避免整棵子树停在未标状态（严禁改动 source === "user" 的手动设定）；混杂的子事情请拆开归位，不要合并跨归属事情。',
     );
   }
   if (params.topicId) {
@@ -228,6 +258,8 @@ export function preparePluginRun(
       toMs: params.toMs,
       timezone: params.timezone,
       lang: params.lang,
+      scope: activeScope,
+      scopeConfig: params.scopeConfig,
     });
     prepackedBriefing = briefing.markdown;
   }

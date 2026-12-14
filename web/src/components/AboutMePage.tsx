@@ -14,6 +14,7 @@ import type {
   InsightRangePreset,
   OverviewResponse,
   ReflectionInsightKind,
+  ScopeFilter,
 } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentMark, getAgentMeta } from './AgentBadge.tsx';
@@ -161,6 +162,7 @@ function computeOverviewBounds(preset: InsightRangePreset, now: number): { from:
 
 interface AboutMePageProps {
   gap: number;
+  workScope?: ScopeFilter;
   refreshKey: number;
   onFilterAgentInReview: (agent: string) => void;
   onJumpDayInReview: (ymd: string) => void;
@@ -178,6 +180,7 @@ interface AboutMePageProps {
 
 export function AboutMePage({
   gap,
+  workScope = 'all',
   refreshKey,
   onFilterAgentInReview,
   onJumpDayInReview,
@@ -207,7 +210,7 @@ export function AboutMePage({
     setOverviewLoading(true);
     const bounds = computeOverviewBounds(rangePreset, Date.now());
     api
-      .overview({ from: bounds.from, to: bounds.to, gap, groupBy: 'topic', compact: true }, ctrl.signal)
+      .overview({ from: bounds.from, to: bounds.to, gap, groupBy: 'topic', scope: workScope, compact: true }, ctrl.signal)
       .then((ov) => {
         if (alive) setOverview(ov);
       })
@@ -223,14 +226,17 @@ export function AboutMePage({
       alive = false;
       ctrl.abort();
     };
-  }, [rangePreset, gap, refreshKey, onToast, bi]);
+  }, [rangePreset, gap, workScope, refreshKey, onToast, bi]);
 
   // Load range-independent 12-week heatmap & reflection insights
   useEffect(() => {
     const ctrl = new AbortController();
     let alive = true;
     setInsightsLoading(true);
-    Promise.all([api.heatmap({ weeks: 12, gap }, ctrl.signal), api.insights(undefined, ctrl.signal)])
+    Promise.all([
+      api.heatmap({ weeks: 12, gap, scope: workScope }, ctrl.signal),
+      api.insights(undefined, ctrl.signal, workScope),
+    ])
       .then(([hm, ins]) => {
         if (!alive) return;
         setHeatmap(hm);
@@ -248,7 +254,7 @@ export function AboutMePage({
       alive = false;
       ctrl.abort();
     };
-  }, [gap, refreshKey, onToast, bi]);
+  }, [gap, workScope, refreshKey, onToast, bi]);
 
   // Latest insight per kind sorted by createdAt DESC (so newly generated 'all' insights always win)
   const latestByKind = useMemo(() => {
@@ -709,6 +715,12 @@ export function AboutMePage({
               <span className="insight-method-pill" data-testid="insight-method-pill">
                 {bi(activeLens.zhMethod, activeLens.enMethod)}
               </span>
+              {workScope === 'all' && activeInsight.scope === 'work' && (
+                <span className="insight-method-pill">{bi('仅工作', 'Work')}</span>
+              )}
+              {workScope === 'all' && activeInsight.scope === 'personal' && (
+                <span className="insight-method-pill">{bi('仅个人', 'Personal')}</span>
+              )}
               <span>{bi(activeLens.zhSummary, activeLens.enSummary)}</span>
             </div>
 
@@ -749,6 +761,12 @@ export function AboutMePage({
               <span className="insight-method-pill" data-testid="insight-method-pill">
                 {bi(activeLens.zhMethod, activeLens.enMethod)}
               </span>
+              {workScope === 'all' && activeInsight.scope === 'work' && (
+                <span className="insight-method-pill">{bi('仅工作', 'Work')}</span>
+              )}
+              {workScope === 'all' && activeInsight.scope === 'personal' && (
+                <span className="insight-method-pill">{bi('仅个人', 'Personal')}</span>
+              )}
               <span>{bi(activeLens.zhSummary, activeLens.enSummary)}</span>
             </div>
             <MarkdownView text={activeInsight.body} />

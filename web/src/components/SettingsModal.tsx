@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import {
   api,
   formatLocalDate,
   formatLocalTime,
+  sessionDisplayTitle,
   shortProject,
 } from '../api.ts';
 import type {
@@ -11,7 +12,10 @@ import type {
   AutoClassifySchedule,
   CliRunnerKind,
   RecentRunItem,
+  ScopeConfig,
+  ScopeFilter,
   SourcesResponse,
+  WorkScope,
 } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentMark, getAgentMeta } from './AgentBadge.tsx';
@@ -25,11 +29,15 @@ interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
   gap: number;
+  workScope?: ScopeFilter;
+  hasScopeConfig?: boolean;
   refreshKey: number;
   syncing: boolean;
   demoMode?: boolean;
   onChangeGap: (gap: number) => void;
+  onChangeWorkScope?: (scope: ScopeFilter) => void;
   onTriggerSync: () => void;
+  onRequestConsolidate?: () => void;
   onClose: () => void;
   onDataChanged: () => void;
   onToast: (msg: string) => void;
@@ -39,11 +47,15 @@ export function SettingsModal({
   open,
   initialTab = 'sources',
   gap,
+  workScope = 'all',
+  hasScopeConfig = false,
   refreshKey,
   syncing,
   demoMode = false,
   onChangeGap,
+  onChangeWorkScope,
   onTriggerSync,
+  onRequestConsolidate,
   onClose,
   onDataChanged,
   onToast,
@@ -71,6 +83,8 @@ export function SettingsModal({
     | null
   >(null);
   const [clearingAgent, setClearingAgent] = useState(false);
+  const [ignoredExpanded, setIgnoredExpanded] = useState(false);
+  const [restoringSessionId, setRestoringSessionId] = useState<string | null>(null);
   const [sampleText, setSampleText] = useState(
     'curl -H "Authorization: Bearer sk-proj-demoSecretValue1234567890" https://user:pass1234@example.internal/api?token=abc987654321',
   );
@@ -367,6 +381,145 @@ export function SettingsModal({
     }
   };
 
+  const scopeConfig: ScopeConfig = data?.scope ?? { defaultScope: 'none', rules: [] };
+
+  const normPath = (p: string): string => {
+    const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+    return /^[a-z]:/i.test(s) ? s.toLowerCase() : s;
+  };
+
+  const hostScopeOf = (hostName: string): '' | WorkScope => {
+    const rule = scopeConfig.rules.find((r) => 'host' in r && r.host === hostName);
+    return rule ? rule.scope : '';
+  };
+
+  const projectScopeOf = (proj: { cwd: string | null; repoUrl: string | null }): '' | WorkScope => {
+    if (proj.repoUrl) {
+      const exactRepo = scopeConfig.rules.find((r) => 'repoUrl' in r && r.repoUrl === proj.repoUrl);
+      if (exactRepo) return exactRepo.scope;
+    }
+    if (proj.cwd) {
+      const target = normPath(proj.cwd);
+      const exactCwd = scopeConfig.rules.find((r) => 'cwd' in r && normPath(r.cwd) === target);
+      if (exactCwd) return exactCwd.scope;
+    }
+    return '';
+  };
+
+  const scopeEnabled = data ? Boolean(data.hasScopeConfig) : hasScopeConfig;
+
+  const toggleScopeEnabled = async (nextEnabled: boolean) => {
+    if (guardDemoWrite()) return;
+    setSaving(true);
+    try {
+      await api.updateScopeConfig({ enabled: nextEnabled });
+      if (!nextEnabled && workScope !== 'all') {
+        onChangeWorkScope?.('all');
+      }
+      onDataChanged();
+      await loadAll();
+      onToast(
+        nextEnabled
+          ? bi('已开启「工作 / 个人」区分', 'Work & Personal separation turned on')
+          : bi('已关闭「工作 / 个人」区分（已保存的规则与标记保留不动）', 'Work & Personal separation turned off (saved rules & tags kept)'),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const updateDefaultScope = async (defaultScope: WorkScope) => {
+    if (guardDemoWrite()) return;
+    setSaving(true);
+    try {
+      await api.updateScopeConfig({ defaultScope });
+      onDataChanged();
+      await loadAll();
+      onToast(
+        defaultScope === 'work'
+          ? bi('未命中规则和事情的对话将默认算「工作」', 'Unmatched sessions now default to Work')
+          : bi('未命中规则和事情的对话将默认算「个人」', 'Unmatched sessions now default to Personal'),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreIgnored = async (sessionId: string) => {
+    if (guardDemoWrite()) return;
+    setRestoringSessionId(sessionId);
+    try {
+      await api.setSessionIgnore(sessionId, false);
+      onDataChanged();
+      await loadAll();
+      onToast(
+        bi(
+          '已恢复显示该对话，AI 不会再次自动忽略它',
+          'Session restored — AI will not auto-ignore it again',
+        ),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setRestoringSessionId(null);
+    }
+  };
+
+  const updateHostScope = async (host: string, next: '' | WorkScope) => {
+    if (guardDemoWrite()) return;
+    setSaving(true);
+    try {
+      await api.updateScopeConfig({ rule: { host, scope: next || null } });
+      onDataChanged();
+      await loadAll();
+      onToast(
+        next === 'work'
+          ? bi(`${host} 的对话已设为「工作」`, `${host} set to Work`)
+          : next === 'personal'
+            ? bi(`${host} 的对话已设为「个人」`, `${host} set to Personal`)
+            : bi(`${host} 已恢复跟随默认`, `${host} reset to default`),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const updateProjectScope = async (
+    proj: { cwd: string | null; repoUrl: string | null },
+    next: '' | WorkScope,
+  ) => {
+    if (guardDemoWrite()) return;
+    const rule = proj.repoUrl
+      ? { repoUrl: proj.repoUrl, scope: next || null }
+      : proj.cwd
+        ? { cwd: proj.cwd, scope: next || null }
+        : null;
+    if (!rule) return;
+    setSaving(true);
+    try {
+      await api.updateScopeConfig({ rule });
+      onDataChanged();
+      await loadAll();
+      onToast(
+        next === 'work'
+          ? bi('仓库归属已设为「工作」', 'Repository set to Work')
+          : next === 'personal'
+            ? bi('仓库归属已设为「个人」', 'Repository set to Personal')
+            : bi('仓库归属已恢复跟随默认', 'Repository scope reset to default'),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleInstallSkills = async () => {
     if (guardDemoWrite()) return;
     setInstallingSkills(true);
@@ -472,7 +625,7 @@ export function SettingsModal({
 
   return (
     <div className="overlay-mask" onClick={onClose}>
-      <div className="modal-sheet" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-sheet" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
         {/* Header with Segmented Tabs */}
         <div
           className="hair-b"
@@ -490,7 +643,7 @@ export function SettingsModal({
               {(
                 [
                   ['sources', bi('数据源', 'Sources')],
-                  ['privacy', bi('隐私', 'Privacy')],
+                  ['privacy', bi('隐私与分组', 'Privacy & Scope')],
                   ['schedule', bi('定时', 'Schedule')],
                   ['mcp', 'MCP & Skills'],
                 ] as const
@@ -568,6 +721,64 @@ export function SettingsModal({
             </button>
           </div>
         </div>
+
+        {/* Stealth Work/Personal View Switcher (visible inside Settings whenever separation is enabled) */}
+        {scopeEnabled && onChangeWorkScope && (
+          <div
+            data-testid="settings-scope-strip"
+            className="hair-b"
+            style={{
+              padding: '9px 20px',
+              background: 'var(--subtle)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }}>
+              <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink)' }}>{bi('当前视图', 'Current View')}</span>
+              <span className="truncate" style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+                {bi('关闭设置后主界面不留痕迹，方便随时截图', 'Filters all views quietly; invisible outside Settings')}
+              </span>
+            </div>
+            <div
+              className="mac-seg"
+              role="tablist"
+              data-testid="settings-scope-switcher"
+              aria-label={bi('切换当前视图', 'Switch current view')}
+            >
+              {(
+                [
+                  ['all', bi('全部', 'All')],
+                  ['work', bi('仅工作', 'Work')],
+                  ['personal', bi('仅个人', 'Personal')],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  role="tab"
+                  aria-selected={workScope === val}
+                  data-scope={val}
+                  className={`mac-seg-btn ${workScope === val ? 'on' : ''}`}
+                  onClick={() => {
+                    onChangeWorkScope(val);
+                    onToast(
+                      val === 'work'
+                        ? bi('当前视图已切至「仅工作」', 'Switched view to Work only')
+                        : val === 'personal'
+                          ? bi('当前视图已切至「仅个人」', 'Switched view to Personal only')
+                          : bi('当前视图已切至「全部」', 'Switched view to All'),
+                    );
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Body */}
         <div
@@ -1086,56 +1297,259 @@ export function SettingsModal({
             </>
           ) : tab === 'privacy' ? (
             <>
-              <div className="hair-all" style={{ borderRadius: 9, overflowX: 'hidden', maxHeight: 240, overflowY: 'auto', flexShrink: 0 }}>
-                {data.projects.length === 0 ? (
-                  <div style={{ padding: '14px 16px', fontSize: 13, color: 'var(--ink-3)' }}>
-                    {bi('同步后将列出全部仓库与目录。', 'Repositories and directories will appear after syncing.')}
+              {/* Work & Personal Scope Card */}
+              <div
+                data-testid="scope-settings-card"
+                className="hair-all"
+                style={{ borderRadius: 9, overflow: 'hidden', flexShrink: 0 }}
+              >
+                <div
+                  style={{
+                    padding: '11px 14px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>
+                      {bi('区分工作与个人', 'Separate Work & Personal')}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2, lineHeight: 1.5 }}>
+                      {scopeEnabled
+                        ? bi(
+                            '可在上方切换当前视图；AI 归类与整理会自动判断归属，下方规则按需选填。',
+                            'Switch views in the bar above. AI auto-tags topics; optional rules below override by default, host, or repo.',
+                          )
+                        : bi(
+                            '默认关闭。开启后可分开查看、汇报和生成画像卡，AI 也会自动判断事情归属。',
+                            'Off by default. Turn on to separate views, reports, and cards — AI will also auto-tag topics.',
+                          )}
+                    </div>
                   </div>
-                ) : (
-                  data.projects.slice(0, 30).map((p, i) => {
-                    const lvl = privacyLevelOf(p);
-                    return (
-                      <div
-                        key={p.project}
-                        className={i > 0 ? 'hair-t' : ''}
-                        style={{
-                          padding: '10px 14px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 10,
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div className="mono truncate" style={{ fontSize: 12.5 }}>
-                            {shortProject(p.project)}
-                          </div>
-                          <div className="num" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
-                            {bi(`${p.sessions} 场`, `${p.sessions} sessions`)}
-                          </div>
-                        </div>
-                        <div className="mac-seg">
-                          {(
-                            [
-                              ['full', bi('全量', 'Full')],
-                              ['stats_only', bi('仅统计', 'Stats')],
-                              ['ignore', bi('忽略', 'Ignore')],
-                            ] as const
-                          ).map(([val, label]) => (
-                            <button
-                              key={val}
-                              type="button"
-                              className={`mac-seg-btn ${lvl === val ? 'on' : ''}`}
-                              onClick={() => void updatePrivacy(p, val)}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
+                  <button
+                    type="button"
+                    data-testid="scope-enabled-toggle"
+                    className="mac-btn"
+                    disabled={saving}
+                    style={{
+                      flexShrink: 0,
+                      color: scopeEnabled ? 'var(--c-green)' : 'var(--ink-3)',
+                    }}
+                    onClick={() => void toggleScopeEnabled(!scopeEnabled)}
+                  >
+                    {scopeEnabled ? bi('已开启', 'On') : bi('已关闭', 'Off')}
+                  </button>
+                </div>
+
+                {scopeEnabled && (
+                  <>
+                    <div
+                      className="hair-t"
+                      style={{
+                        padding: '8px 14px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                          {bi('默认归属', 'Default Scope')}
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--ink-3)', marginLeft: 6 }}>
+                          {bi('未命中规则与事情时的兜底，保证每场对话都有归属', 'Fallback so every session belongs to Work or Personal')}
+                        </span>
                       </div>
-                    );
-                  })
+                      <div
+                        className="mac-seg"
+                        data-testid="default-scope-seg"
+                        role="group"
+                        aria-label={bi('默认归属', 'Default scope')}
+                        style={{ flexShrink: 0 }}
+                      >
+                        <button
+                          type="button"
+                          disabled={saving}
+                          className={`mac-seg-btn ${scopeConfig.defaultScope !== 'work' ? 'on' : ''}`}
+                          onClick={() => void updateDefaultScope('personal')}
+                        >
+                          {bi('默认算个人', 'Default: Personal')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          className={`mac-seg-btn ${scopeConfig.defaultScope === 'work' ? 'on' : ''}`}
+                          onClick={() => void updateDefaultScope('work')}
+                        >
+                          {bi('默认算工作', 'Default: Work')}
+                        </button>
+                      </div>
+                    </div>
+
+                    {hostRows.map((h) => {
+                      const hs = hostScopeOf(h.name);
+                      return (
+                        <div
+                          key={h.name}
+                          className="hair-t"
+                          style={{
+                            padding: '8px 14px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, display: 'flex', alignItems: 'baseline', gap: 6 }}>
+                            <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                              {h.name}
+                            </span>
+                            <span className="truncate" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
+                              {h.ssh === null ? bi('本机', 'Local') : h.ssh}
+                            </span>
+                          </div>
+                          <div className="mac-seg" role="group" aria-label={bi(`${h.name} 归属`, `${h.name} scope`)}>
+                            {(
+                              [
+                                ['', bi('跟随默认', 'Default')],
+                                ['work', bi('工作', 'Work')],
+                                ['personal', bi('个人', 'Personal')],
+                              ] as const
+                            ).map(([val, label]) => (
+                              <button
+                                key={val || 'default'}
+                                type="button"
+                                disabled={saving}
+                                className={`mac-seg-btn ${hs === val ? 'on' : ''}`}
+                                onClick={() => void updateHostScope(h.name, val)}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    <div
+                      className="hair-t"
+                      style={{
+                        padding: '8px 14px',
+                        background: 'var(--subtle)',
+                        fontSize: 11.5,
+                        color: 'var(--ink-3)',
+                        lineHeight: 1.55,
+                      }}
+                    >
+                      {bi('机器与仓库规则立即生效；已归类的历史事情跑一次', 'Host & repo rules apply immediately. Run ')}
+                      {onRequestConsolidate ? (
+                        <button
+                          type="button"
+                          className="mac-btn-ghost"
+                          style={{
+                            display: 'inline',
+                            height: 'auto',
+                            padding: '0 2px',
+                            fontSize: 11.5,
+                            color: 'var(--accent)',
+                            fontWeight: 500,
+                            verticalAlign: 'baseline',
+                          }}
+                          onClick={() => {
+                            if (guardDemoWrite()) return;
+                            onRequestConsolidate();
+                          }}
+                        >
+                          {bi('「整理全部事情」', 'Reorganize Topics')}
+                        </button>
+                      ) : (
+                        <span>{bi('「整理全部事情」', 'Reorganize Topics')}</span>
+                      )}
+                      {bi('即可自动补标归属。', ' once to auto-tag existing topics.')}
+                    </div>
+                  </>
                 )}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
+                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>
+                  {scopeEnabled
+                    ? bi('按仓库设置分组与隐私', 'Per-Repository Scope & Privacy')
+                    : bi('按仓库设置隐私', 'Per-Repository Privacy')}
+                </div>
+                <div className="hair-all" style={{ borderRadius: 9, overflowX: 'hidden', maxHeight: 240, overflowY: 'auto' }}>
+                  {data.projects.length === 0 ? (
+                    <div style={{ padding: '14px 16px', fontSize: 13, color: 'var(--ink-3)' }}>
+                      {bi('同步后将列出全部仓库与目录。', 'Repositories and directories will appear after syncing.')}
+                    </div>
+                  ) : (
+                    data.projects.slice(0, 30).map((p, i) => {
+                      const lvl = privacyLevelOf(p);
+                      const pScope = projectScopeOf(p);
+                      return (
+                        <div
+                          key={p.project}
+                          className={i > 0 ? 'hair-t' : ''}
+                          style={{
+                            padding: '9px 14px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div className="mono truncate" style={{ fontSize: 12.5 }}>
+                              {shortProject(p.project)}
+                            </div>
+                            <div className="num" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
+                              {bi(`${p.sessions} 场`, `${p.sessions} sessions`)}
+                            </div>
+                          </div>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                            {scopeEnabled && (p.repoUrl || p.cwd) && (
+                              <MacSelect
+                                value={pScope}
+                                onChange={(val) => void updateProjectScope(p, val as '' | WorkScope)}
+                                disabled={saving}
+                                ariaLabel={bi('仓库归属', 'Repository scope')}
+                                align="right"
+                                menuMinWidth={96}
+                                style={{ height: 26, fontSize: 11.5, padding: '0 8px' }}
+                                options={[
+                                  { value: '', label: bi('默认', 'Default') },
+                                  { value: 'work', label: bi('工作', 'Work') },
+                                  { value: 'personal', label: bi('个人', 'Personal') },
+                                ]}
+                              />
+                            )}
+                            <div className="mac-seg">
+                              {(
+                                [
+                                  ['full', bi('全量', 'Full')],
+                                  ['stats_only', bi('仅统计', 'Stats')],
+                                  ['ignore', bi('忽略', 'Ignore')],
+                                ] as const
+                              ).map(([val, label]) => (
+                                <button
+                                  key={val}
+                                  type="button"
+                                  className={`mac-seg-btn ${lvl === val ? 'on' : ''}`}
+                                  onClick={() => void updatePrivacy(p, val)}
+                                >
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1163,6 +1577,111 @@ export function SettingsModal({
                   {redactedText || '…'}
                 </div>
               </div>
+
+              {(data.ignoredSessions?.length ?? 0) > 0 && (
+                <div
+                  data-testid="ignored-sessions-section"
+                  className="hair-all"
+                  style={{ borderRadius: 9, overflow: 'hidden', flexShrink: 0 }}
+                >
+                  <button
+                    type="button"
+                    data-testid="ignored-sessions-toggle"
+                    onClick={() => setIgnoredExpanded((v) => !v)}
+                    style={{
+                      width: '100%',
+                      padding: '10px 14px',
+                      background: 'transparent',
+                      border: 'none',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      color: 'var(--ink)',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 500 }}>
+                      {ignoredExpanded ? (
+                        <ChevronDown size={13} strokeWidth={1.7} style={{ color: 'var(--ink-3)' }} />
+                      ) : (
+                        <ChevronRight size={13} strokeWidth={1.7} style={{ color: 'var(--ink-3)' }} />
+                      )}
+                      <span>
+                        {bi(
+                          `已忽略对话（${data.ignoredSessions!.length}）`,
+                          `Ignored Sessions (${data.ignoredSessions!.length})`,
+                        )}
+                      </span>
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--ink-3)' }}>
+                      {bi('不计入统计与报告，随时可恢复', 'Excluded from stats & reports · reversible')}
+                    </span>
+                  </button>
+
+                  {ignoredExpanded && (
+                    <div
+                      data-testid="ignored-sessions-list"
+                      className="hair-t thin-scroll"
+                      style={{ maxHeight: 240, overflowY: 'auto' }}
+                    >
+                      {data.ignoredSessions!.map((s, idx) => (
+                        <div
+                          key={s.id}
+                          className={idx > 0 ? 'hair-t' : ''}
+                          style={{
+                            padding: '9px 14px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                              {sessionDisplayTitle({ title: s.title, firstInput: s.firstInput, id: s.id })}
+                            </div>
+                            <div
+                              className="num"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                fontSize: 11,
+                                color: 'var(--ink-3)',
+                                marginTop: 2,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <AgentMark agent={s.agent} size={10.5} />
+                              <span>{getAgentMeta(s.agent).short}</span>
+                              <span>·</span>
+                              <span>{formatLocalDate(s.lastActiveAt || s.startedAt)}</span>
+                              <span>·</span>
+                              <span>
+                                {s.ignoredSource === 'user'
+                                  ? bi('手动忽略', 'Manual')
+                                  : bi('AI 自动忽略', 'Auto')}
+                              </span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`restore-ignored-${s.id}`}
+                            className="mac-btn"
+                            disabled={restoringSessionId === s.id}
+                            style={{ flexShrink: 0, height: 26, padding: '0 10px', fontSize: 11.5 }}
+                            onClick={() => void handleRestoreIgnored(s.id)}
+                          >
+                            {bi('恢复', 'Restore')}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           ) : tab === 'schedule' ? (
             <div className="hair-all" style={{ borderRadius: 9, overflow: 'hidden', flexShrink: 0 }}>
@@ -1366,7 +1885,19 @@ export function SettingsModal({
                   menuMinWidth={150}
                   options={(() => {
                     const labelOf = (id: string) =>
-                      id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id === 'agy' ? 'Antigravity' : id;
+                      id === 'claude'
+                        ? 'Claude Code'
+                        : id === 'codex'
+                          ? 'Codex'
+                          : id === 'agy'
+                            ? 'Antigravity'
+                            : id === 'opencode'
+                              ? 'OpenCode'
+                              : id === 'pi'
+                                ? 'Pi'
+                                : id === 'dsh'
+                                  ? 'DeepSeek Harness'
+                                  : id;
                     const installed = data.detectedRunners.filter((r) => r.installed);
                     const opts: { value: string; label: string }[] = [
                       { value: 'auto', label: bi('自动选择', 'Auto') },

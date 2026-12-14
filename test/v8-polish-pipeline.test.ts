@@ -1001,7 +1001,7 @@ test('shouldAutoOpenBrowser allows local interactive loopback only and blocks SS
     shouldAutoOpenBrowser({ bind: '127.0.0.1', noOpen: false, isTTY: true, env: { SSH_TTY: '/dev/pts/0' } }),
     false,
   );
-  assert.deepEqual([...CLI_RUNNERS].sort(), ['agy', 'claude', 'codex']);
+  assert.deepEqual([...CLI_RUNNERS].sort(), ['agy', 'claude', 'codex', 'dsh', 'opencode', 'pi']);
 });
 
 test('resolveRunner uses pure binary installed/not_installed detection and weekly-report documents project fallback', () => {

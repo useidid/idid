@@ -11,6 +11,7 @@ import type {
   Insight,
   InsightBasis,
   Ms,
+  ScopeFilter,
   Source,
   Span,
   Topic,
@@ -18,6 +19,7 @@ import type {
   TopicProgressPayload,
   TopicProgressRecord,
   TopicStatus,
+  WorkScope,
 } from '../types.ts';
 import { InputError } from '../errors.ts';
 import { spanBounds } from './read.ts';
@@ -26,7 +28,7 @@ import { spanBounds } from './read.ts';
 // replaces only rows that are not the user's, and its writes carry a run id so
 // that they can be taken back. A write with source 'user' carries none.
 
-const TOPIC_COLUMNS = 'id, parent_id AS parentId, name, status, source, created_at AS createdAt';
+const TOPIC_COLUMNS = 'id, parent_id AS parentId, name, status, scope, source, created_at AS createdAt';
 const MAX_TOPIC_DEPTH = 3;
 
 function topicAncestorDepth(db: DatabaseSync, parentId: string | null): number {
@@ -81,7 +83,7 @@ type RunUndoSnapshot =
   | {
       kind: 'topic-update';
       topicId: string;
-      prev: { parentId: string | null; name: string; status: TopicStatus; source: Source };
+      prev: { parentId: string | null; name: string; status: TopicStatus; scope?: WorkScope | null; source: Source };
     };
 
 export interface RunMeta {
@@ -157,6 +159,7 @@ export interface TopicInput {
   name?: string;
   parentId?: string | null;
   status?: TopicStatus;
+  scope?: WorkScope | null;
   source: Source;
   /** Optional engine tag so automatic updates record an undoable run snapshot. */
   engine?: string;
@@ -187,8 +190,16 @@ export function upsertTopic(db: DatabaseSync, input: TopicInput): Topic {
       }
       const id = input.createId ?? randomUUID();
       db.prepare(
-        'INSERT INTO topics (id, parent_id, name, status, source, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(id, input.parentId ?? null, input.name, input.status ?? 'active', input.source, Date.now());
+        'INSERT INTO topics (id, parent_id, name, status, scope, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        input.parentId ?? null,
+        input.name,
+        input.status ?? 'active',
+        input.scope ?? null,
+        input.source,
+        Date.now(),
+      );
       return byId(id)!;
     }
 
@@ -211,10 +222,12 @@ export function upsertTopic(db: DatabaseSync, input: TopicInput): Topic {
       throw new InputError(`a topic named "${name}" already exists there: ${taken.id}`);
     }
     const nextStatus = input.status ?? topic.status;
+    const nextScope = input.scope === undefined ? topic.scope : input.scope;
     const changed =
       parentId !== topic.parentId ||
       name !== topic.name ||
       nextStatus !== topic.status ||
+      nextScope !== topic.scope ||
       input.source !== topic.source;
     if (changed && input.source !== 'user' && input.engine) {
       recordRun(db, {
@@ -229,21 +242,143 @@ export function upsertTopic(db: DatabaseSync, input: TopicInput): Topic {
               parentId: topic.parentId,
               name: topic.name,
               status: topic.status,
+              scope: topic.scope,
               source: topic.source,
             },
           },
         },
       });
     }
-    db.prepare('UPDATE topics SET parent_id = ?, name = ?, status = ?, source = ? WHERE id = ?').run(
+    db.prepare('UPDATE topics SET parent_id = ?, name = ?, status = ?, scope = ?, source = ? WHERE id = ?').run(
       parentId,
       name,
       nextStatus,
+      nextScope,
       input.source,
       topic.id,
     );
     return byId(topic.id)!;
   });
+}
+
+/** Sets or clears a manual work/personal override on a single session. */
+export function setSessionManualScope(
+  db: DatabaseSync,
+  sessionId: string,
+  scope: WorkScope | null,
+): { sessionId: string; manualScope: WorkScope | null } {
+  const existing = get<{ id: string }>(db, 'SELECT id FROM sessions WHERE id = ?', sessionId);
+  if (!existing) throw new InputError(`session not found: ${sessionId}`);
+  db.prepare('UPDATE sessions SET manual_scope = ? WHERE id = ?').run(scope, sessionId);
+  return { sessionId, manualScope: scope };
+}
+
+export interface IgnoredSessionItem {
+  id: string;
+  title: string | null;
+  agent: Agent;
+  host: string;
+  project: string | null;
+  startedAt: Ms;
+  lastActiveAt: Ms;
+  ownTurns: number;
+  firstInput: string | null;
+  ignoredSource: Source | null;
+  ignoredAt: Ms | null;
+}
+
+export interface SetSessionIgnoredResult {
+  sessionId: string;
+  ignored: boolean;
+  ignoredSource: Source | null;
+  ignoredAt: Ms | null;
+  runId: string | null;
+  skipped?: string;
+}
+
+/**
+ * Mutes or restores a single session without deleting raw data.
+ * User actions (`source: 'user'`) always persist `ignored_source = 'user'` — even when restoring
+ * (`ignored: false`) — so later automatic AI passes never re-ignore a session the user restored.
+ */
+export function setSessionIgnored(
+  db: DatabaseSync,
+  sessionId: string,
+  opts: { ignored: boolean; source: Source; engine?: string },
+): SetSessionIgnoredResult {
+  return transaction(db, () => {
+    const existing = get<{ id: string; ignored: number; ignoredSource: Source | null; ignoredAt: Ms | null }>(
+      db,
+      'SELECT id, ignored, ignored_source AS ignoredSource, ignored_at AS ignoredAt FROM sessions WHERE id = ?',
+      sessionId,
+    );
+    if (!existing) throw new InputError(`session not found: ${sessionId}`);
+
+    const byUser = opts.source === 'user';
+    if (!byUser && existing.ignoredSource === 'user') {
+      return {
+        sessionId,
+        ignored: existing.ignored === 1,
+        ignoredSource: existing.ignoredSource,
+        ignoredAt: existing.ignoredAt,
+        runId: null,
+        skipped: 'the user already decided ignore state for this session',
+      };
+    }
+
+    if (opts.ignored) {
+      const runId = byUser
+        ? null
+        : recordRun(db, { analyzer: 'ignore', engine: opts.engine ?? 'model', sessionId });
+      const now = Date.now();
+      db.prepare(
+        `UPDATE sessions
+            SET ignored = 1, ignored_source = ?, ignored_at = ?, ignored_run_id = ?
+          WHERE id = ?`,
+      ).run(opts.source, now, runId, sessionId);
+      return {
+        sessionId,
+        ignored: true,
+        ignoredSource: opts.source,
+        ignoredAt: now,
+        runId,
+      };
+    }
+
+    const nextSource: Source | null = byUser ? 'user' : null;
+    db.prepare(
+      `UPDATE sessions
+          SET ignored = 0, ignored_source = ?, ignored_at = NULL, ignored_run_id = NULL
+        WHERE id = ?`,
+    ).run(nextSource, sessionId);
+    return {
+      sessionId,
+      ignored: false,
+      ignoredSource: nextSource,
+      ignoredAt: null,
+      runId: null,
+    };
+  });
+}
+
+export function listIgnoredSessions(db: DatabaseSync, limit = 200): IgnoredSessionItem[] {
+  return all<IgnoredSessionItem>(
+    db,
+    `SELECT s.id, s.title, s.agent, s.host,
+            COALESCE(s.repo_url, s.cwd) AS project,
+            COALESCE(o.started_at, 0) AS startedAt,
+            COALESCE(o.last_active_at, 0) AS lastActiveAt,
+            COALESCE(o.turn_count, 0) AS ownTurns,
+            SUBSTR(o.first_input, 1, 120) AS firstInput,
+            s.ignored_source AS ignoredSource,
+            s.ignored_at AS ignoredAt
+       FROM sessions s
+       LEFT JOIN session_overview o ON o.session_id = s.id
+      WHERE s.kind = 'main' AND s.ignored = 1
+      ORDER BY COALESCE(s.ignored_at, 0) DESC, COALESCE(o.last_active_at, 0) DESC, s.id
+      LIMIT ?`,
+    limit,
+  );
 }
 
 /** Releases manual protection on a topic so future automatic runs may maintain it again. */
@@ -293,7 +428,7 @@ export function dismissStalledTopic(
        SELECT MAX(COALESCE(tn.ended_at, tn.started_at)) AS lastActiveAt
          FROM descendants d
          JOIN topic_links l ON l.topic_id = d.id
-         JOIN sessions s ON s.id = l.session_id AND s.kind = 'main'
+         JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
          JOIN turns tn ON tn.session_id = s.id`,
       topicId,
     );
@@ -663,7 +798,7 @@ export function listTopicsCatalog(
               ORDER BY a.source = 'user' DESC, a.created_at DESC, a.rowid DESC LIMIT 1) AS rawSummary,
             SUBSTR(o.first_input, 1, 90) AS firstInput
        FROM topic_links l
-       JOIN sessions s ON s.id = l.session_id AND s.kind = 'main'
+       JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
        JOIN session_overview o ON o.session_id = s.id
       WHERE l.topic_id = ?
       GROUP BY s.id
@@ -712,7 +847,10 @@ export function listTopics(
   return all(
     db,
     `SELECT ${TOPIC_COLUMNS},
-            (SELECT COUNT(DISTINCT session_id) FROM topic_links WHERE topic_id = topics.id) AS sessions
+            (SELECT COUNT(DISTINCT l.session_id)
+               FROM topic_links l
+               JOIN sessions s ON s.id = l.session_id
+              WHERE l.topic_id = topics.id AND s.ignored = 0) AS sessions
        FROM topics WHERE ? IS NULL OR status = ? ORDER BY name, id`,
     opts.status ?? null,
     opts.status ?? null,
@@ -728,6 +866,8 @@ export interface LinksInput {
   sessions: {
     sessionId: string;
     links: { topicId: string; startTurnId?: string | null; endTurnId?: string | null; reason?: string }[];
+    /** Optional: mute an unmistakably empty/broken throwaway noise session (undoable via runId; respects user lock). */
+    ignore?: boolean;
   }[];
   source: Source;
   /** Who did the reasoning, for the run record. Unused when the source is 'user'. */
@@ -738,6 +878,7 @@ export interface LinksResult {
   sessionId: string;
   runId: string | null;
   written: number;
+  ignored?: boolean;
   /** Why nothing was written. */
   skipped?: string;
 }
@@ -755,7 +896,34 @@ export function setTopicLinks(db: DatabaseSync, input: LinksInput): LinksResult[
          (id, topic_id, session_id, start_turn_id, end_turn_id, reason, source, run_id, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    return input.sessions.map(({ sessionId, links }): LinksResult => {
+    return input.sessions.map(({ sessionId, links, ignore }): LinksResult => {
+      if (ignore === true) {
+        const sess = get<{ id: string; ignoredSource: Source | null }>(
+          db,
+          'SELECT id, ignored_source AS ignoredSource FROM sessions WHERE id = ?',
+          sessionId,
+        );
+        if (!sess) throw new InputError(`session not found: ${sessionId}`);
+        const byUser = input.source === 'user';
+        const runId = byUser ? null : recordRun(db, { analyzer: 'topics', engine: input.engine, sessionId });
+        if (
+          !byUser &&
+          (sess.ignoredSource === 'user' ||
+            get(db, `SELECT 1 FROM topic_links WHERE session_id = ? AND source = 'user'`, sessionId))
+        ) {
+          return { sessionId, runId, written: 0, skipped: 'the user protected or linked this session by hand' };
+        }
+        db.prepare(`DELETE FROM topic_links WHERE session_id = ? ${byUser ? '' : "AND source <> 'user'"}`).run(
+          sessionId,
+        );
+        db.prepare(
+          `UPDATE sessions
+              SET ignored = 1, ignored_source = ?, ignored_at = ?, ignored_run_id = ?
+            WHERE id = ?`,
+        ).run(input.source, Date.now(), runId, sessionId);
+        return { sessionId, runId, written: 0, ignored: true };
+      }
+
       const spans = links.map((link) => {
         if (!topicExists.get(link.topicId)) throw new InputError(`topic not found: ${link.topicId}`);
         const span = { sessionId, startTurnId: link.startTurnId ?? null, endTurnId: link.endTurnId ?? null };
@@ -831,6 +999,7 @@ export function writeAnnotation(
 export interface InsightInput {
   id?: string;
   kind: Insight['kind'];
+  scope?: ScopeFilter;
   periodStart: Ms;
   periodEnd: Ms;
   body: string;
@@ -848,12 +1017,14 @@ export function writeInsight(db: DatabaseSync, input: InsightInput): { id: strin
         ? null
         : recordRun(db, { analyzer: input.kind, engine: input.engine, sessionId: null });
     const id = input.id ?? randomUUID();
+    const scope: ScopeFilter = input.scope ?? 'all';
     db.prepare(
-      `INSERT INTO insights (id, kind, period_start, period_end, body, basis, source, run_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO insights (id, kind, scope, period_start, period_end, body, basis, source, run_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.kind,
+      scope,
       input.periodStart,
       input.periodEnd,
       input.body,
@@ -872,16 +1043,22 @@ export function writeInsight(db: DatabaseSync, input: InsightInput): { id: strin
  */
 export function listInsights(
   db: DatabaseSync,
-  opts: { kind?: Insight['kind']; from?: Ms; to?: Ms; limit?: number } = {},
+  opts: { kind?: Insight['kind']; scope?: ScopeFilter; exactScope?: boolean; from?: Ms; to?: Ms; limit?: number } = {},
 ): Insight[] {
+  const scopeFilter =
+    opts.scope && (opts.exactScope || opts.scope !== 'all') ? opts.scope : null;
   const rows = all<Omit<Insight, 'basis'> & { basis: string }>(
     db,
-    `SELECT id, kind, period_start AS periodStart, period_end AS periodEnd, body, basis, source,
+    `SELECT id, kind, COALESCE(scope, 'all') AS scope, period_start AS periodStart, period_end AS periodEnd, body, basis, source,
             run_id AS runId, created_at AS createdAt
        FROM insights i
-      WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR period_end > ?) AND (? IS NULL OR period_start < ?)
+      WHERE (? IS NULL OR kind = ?)
+        AND (? IS NULL OR COALESCE(scope, 'all') = ?)
+        AND (? IS NULL OR period_end > ?)
+        AND (? IS NULL OR period_start < ?)
         AND id = (SELECT id FROM insights v
                    WHERE v.kind = i.kind
+                     AND COALESCE(v.scope, 'all') = COALESCE(i.scope, 'all')
                      AND v.period_start = i.period_start
                      AND v.period_end = i.period_end
                      AND COALESCE(json_extract(v.basis, '$.topicId'), '') = COALESCE(json_extract(i.basis, '$.topicId'), '')
@@ -889,6 +1066,8 @@ export function listInsights(
       ORDER BY period_start DESC, kind, created_at DESC LIMIT ?`,
     opts.kind ?? null,
     opts.kind ?? null,
+    scopeFilter,
+    scopeFilter,
     opts.from ?? null,
     opts.from ?? null,
     opts.to ?? null,
@@ -1165,12 +1344,12 @@ export function undoRun(
 
     if (undoMeta && (undoMeta.kind === 'topic-delete' || undoMeta.kind === 'topic-merge')) {
       const insertTopic = db.prepare(
-        `INSERT OR IGNORE INTO topics (id, parent_id, name, status, source, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO topics (id, parent_id, name, status, scope, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const t of undoMeta.deletedTopics) {
         const parentExists = t.parentId === null || Boolean(get(db, 'SELECT 1 FROM topics WHERE id = ?', t.parentId));
-        insertTopic.run(t.id, parentExists ? t.parentId : null, t.name, t.status, t.source, t.createdAt);
+        insertTopic.run(t.id, parentExists ? t.parentId : null, t.name, t.status, t.scope ?? null, t.source, t.createdAt);
       }
 
       for (const ch of undoMeta.reparentedChildren) {
@@ -1243,10 +1422,11 @@ export function undoRun(
           cur.id,
         );
         if (!clash) {
-          db.prepare('UPDATE topics SET parent_id = ?, name = ?, status = ?, source = ? WHERE id = ?').run(
+          db.prepare('UPDATE topics SET parent_id = ?, name = ?, status = ?, scope = ?, source = ? WHERE id = ?').run(
             targetParent,
             undoMeta.prev.name,
             undoMeta.prev.status,
+            undoMeta.prev.scope ?? null,
             undoMeta.prev.source,
             cur.id,
           );
@@ -1267,6 +1447,12 @@ export function undoRun(
       annotations: removed('annotations'),
       insights: removed('insights'),
     };
+    db.prepare(
+      `UPDATE sessions
+          SET ignored = 0, ignored_source = NULL, ignored_at = NULL, ignored_run_id = NULL
+        WHERE ignored_run_id = ? AND COALESCE(ignored_source, '') <> 'user'`,
+    ).run(runId);
+    db.prepare(`UPDATE sessions SET ignored_run_id = NULL WHERE ignored_run_id = ?`).run(runId);
     db.prepare('DELETE FROM runs WHERE id = ?').run(runId);
     return result;
   });

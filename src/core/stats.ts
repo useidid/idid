@@ -179,9 +179,11 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
   const topicsOf = topicsByTurn(db, opts.from, opts.to);
   const wantedTopics =
     opts.topicId === undefined ? null : new Set(topicWithSubtopics(db, opts.topicId));
+  const allowedSessionIds = opts.sessionIds === undefined ? null : new Set(opts.sessionIds);
   const matches = (turn: TurnRow) => {
     const canon = canonicalRepo(turn.repoUrl, turn.cwd);
     return (
+      (allowedSessionIds === null || allowedSessionIds.has(turn.sessionId)) &&
       (opts.agent === undefined || turn.agent === opts.agent) &&
       (opts.host === undefined || turn.host === opts.host) &&
       (opts.project === undefined ||
@@ -254,7 +256,7 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
 
   const turns = all<TurnRow>(
     db,
-    `${TURNS} WHERE t.started_at >= ? AND t.started_at < ? ORDER BY t.started_at`,
+    `${TURNS} WHERE t.started_at >= ? AND t.started_at < ? AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0 ORDER BY t.started_at`,
     opts.from,
     opts.to,
   );
@@ -343,7 +345,13 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
     entry(turnById, id, () => get<TurnRow>(db, `${TURNS} WHERE t.id = ?`, id)!);
   const actions = all<{ ts: Ms; turnId: string }>(
     db,
-    `SELECT ts, turn_id AS turnId FROM human_actions WHERE ts >= ? AND ts < ? ORDER BY ts`,
+    `SELECT h.ts, h.turn_id AS turnId
+       FROM human_actions h
+       JOIN sessions s ON s.id = h.session_id
+       LEFT JOIN sessions p ON s.kind <> 'main' AND p.id = s.parent_id
+      WHERE h.ts >= ? AND h.ts < ?
+        AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0
+      ORDER BY h.ts`,
     opts.from,
     opts.to,
   );

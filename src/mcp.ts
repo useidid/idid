@@ -18,10 +18,14 @@ import {
   writeTopicProgress,
 } from './core/write.ts';
 import { topicDetail } from './core/web.ts';
+import { loadConfig, resolvedScopeConfig } from './config.ts';
+import type { ScopeConfig } from './config.ts';
 import { InputError } from './errors.ts';
 import { present } from './present.ts';
+import { createScopeResolver } from './scope.ts';
 import { parseTime, utcOffset } from './time.ts';
 import { ALL_INSIGHT_KINDS, WRITABLE_INSIGHT_KINDS } from './types.ts';
+import type { ScopeFilter } from './types.ts';
 
 // A Model Context Protocol server over stdio, tools only. It wraps the core
 // functions and adds nothing of its own beyond argument checks, defaults that
@@ -61,6 +65,7 @@ interface Context {
   timezone: string;
   /** Who is calling, for run records. */
   engine: string;
+  scopeConfig: ScopeConfig;
 }
 
 interface Tool {
@@ -120,6 +125,10 @@ const oneOf = (values: readonly string[], description: string): Schema => ({
   description,
 });
 
+const SCOPE_FILTER = oneOf(
+  ['all', 'work', 'personal'],
+  'Optional work/personal scope filter. Default: all.',
+);
 const TZ = string('IANA time zone for reading and showing times. Default: the zone of this machine.');
 const FILTER = {
   from: string('Start of the period: a date (2026-03-01) or a date-time.'),
@@ -128,6 +137,7 @@ const FILTER = {
   host: string('Only this machine.'),
   project: string('Only sessions whose repository URL or working directory contains this text.'),
   topicId: string('Only what is linked to this topic or one of its subtopics.'),
+  scope: SCOPE_FILTER,
   tz: TZ,
 };
 const SPAN = {
@@ -143,7 +153,9 @@ const SOURCE = oneOf(
 const MAX_CHARS = integer('Stop after about this many characters (keeps replies inline without CLI spill-to-file). Default 8000, at most 14000.');
 const budgetOf = (args: Record<string, any>) => Math.max(1, Math.min(args.maxChars ?? 8000, 14_000));
 
-function filterOf(args: Record<string, any>, timezone: string) {
+function filterOf(args: Record<string, any>, timezone: string, db: DatabaseSync, scopeConfig: ScopeConfig) {
+  const scope: ScopeFilter = args.scope === 'work' || args.scope === 'personal' ? args.scope : 'all';
+  const sessionIds = scope !== 'all' ? createScopeResolver(db, scopeConfig).matchingSessionIds(scope) : undefined;
   return {
     from: args.from === undefined ? undefined : parseTime(args.from, timezone),
     to: args.to === undefined ? undefined : parseTime(args.to, timezone),
@@ -151,6 +163,7 @@ function filterOf(args: Record<string, any>, timezone: string) {
     host: args.host,
     project: args.project,
     topicId: args.topicId,
+    ...(sessionIds !== undefined ? { sessionIds } : {}),
   };
 }
 
@@ -176,10 +189,11 @@ const TOOLS: Tool[] = [
       offset: integer('Where the page starts: a nextOffset from the previous page.'),
       textLimit: integer('Longest excerpt of an input or reply. Default 100.'),
     }),
-    run(args, { db, timezone }) {
+    run(args, { db, timezone, scopeConfig }) {
       const offset = args.offset ?? 0;
+      const resolver = createScopeResolver(db, scopeConfig);
       const { total, sessions } = overview(db, {
-        ...filterOf(args, timezone),
+        ...filterOf(args, timezone, db, scopeConfig),
         only: args.only,
         analyzer: args.analyzer,
         kind: args.kind,
@@ -187,7 +201,13 @@ const TOOLS: Tool[] = [
         offset,
         textLimit: args.textLimit ?? 100,
       });
-      return { total, nextOffset: nextOffset(offset, sessions.length, total), sessions };
+      const enriched = resolver.hasScopeConfig
+        ? sessions.map((s) => {
+            const resolved = resolver.resolveSession(s.id);
+            return resolved.scope ? { ...s, workScope: resolved.scope } : s;
+          })
+        : sessions;
+      return { total, nextOffset: nextOffset(offset, sessions.length, total), sessions: enriched };
     },
   },
   {
@@ -240,15 +260,26 @@ const TOOLS: Tool[] = [
       maxChars: MAX_CHARS,
       textLimit: integer('Longest input returned. Default 280.'),
     }),
-    run(args, { db, timezone }) {
+    run(args, { db, timezone, scopeConfig }) {
       const offset = args.offset ?? 0;
       const targetIds = [
         ...(typeof args.sessionId === 'string' && args.sessionId.trim() ? [args.sessionId.trim()] : []),
         ...(Array.isArray(args.sessionIds) ? (args.sessionIds as string[]).filter((s) => typeof s === 'string' && s.trim()) : []),
       ];
+      const baseFilter = filterOf(args, timezone, db, scopeConfig);
+      let finalSessionIds = baseFilter.sessionIds;
+      if (targetIds.length > 0) {
+        const uniqueTargets = [...new Set(targetIds)];
+        if (finalSessionIds !== undefined) {
+          const allowed = new Set(finalSessionIds);
+          finalSessionIds = uniqueTargets.filter((id) => allowed.has(id));
+        } else {
+          finalSessionIds = uniqueTargets;
+        }
+      }
       const { total, inputs } = humanInputs(db, {
-        ...filterOf(args, timezone),
-        ...(targetIds.length > 0 ? { sessionIds: [...new Set(targetIds)] } : {}),
+        ...baseFilter,
+        ...(finalSessionIds !== undefined ? { sessionIds: finalSessionIds } : {}),
         offset,
         textLimit: args.textLimit ?? 280,
         budget: budgetOf(args),
@@ -282,8 +313,8 @@ const TOOLS: Tool[] = [
           'ending) that still counts as agent time. Default 10.',
       ),
     }),
-    run(args, { db, timezone }) {
-      const filter = filterOf(args, timezone);
+    run(args, { db, timezone, scopeConfig }) {
+      const filter = filterOf(args, timezone, db, scopeConfig);
       const to = filter.to ?? Date.now();
       return stats(db, {
         ...filter,
@@ -302,6 +333,7 @@ const TOOLS: Tool[] = [
       'Pass includeCatalog=true for a token-efficient overview including lastActiveAt, existing progress summary, and recent session titles.',
     inputSchema: object({
       status: oneOf(['active', 'done', 'stalled', 'archived'], 'Only topics in this status.'),
+      scope: SCOPE_FILTER,
       includeCatalog: {
         type: 'boolean',
         description: 'Include lastActiveAt, existing progress summary/nextStep, and recent session titles. Default false.',
@@ -309,16 +341,26 @@ const TOOLS: Tool[] = [
       recentLimit: integer('When includeCatalog=true, max recent sessions per topic. Default 8, at most 15.'),
       tz: TZ,
     }),
-    run(args, { db }) {
-      if (args.includeCatalog) {
-        return {
-          topics: listTopicsCatalog(db, {
+    run(args, { db, scopeConfig }) {
+      const resolver = createScopeResolver(db, scopeConfig);
+      const scopeFilter: ScopeFilter = args.scope === 'work' || args.scope === 'personal' ? args.scope : 'all';
+      const rawTopics = args.includeCatalog
+        ? listTopicsCatalog(db, {
             status: args.status,
             recentLimit: Math.min(Math.max(args.recentLimit ?? 8, 1), 15),
-          }),
-        };
-      }
-      return { topics: listTopics(db, { status: args.status }) };
+          })
+        : listTopics(db, { status: args.status });
+      const filtered = rawTopics
+        .filter((t) => {
+          if (scopeFilter === 'all') return true;
+          const eff = resolver.resolveTopic(t.id).effectiveScope;
+          return eff === null || eff === scopeFilter;
+        })
+        .map((t) => {
+          const eff = resolver.resolveTopic(t.id).effectiveScope;
+          return eff ? { ...t, effectiveScope: eff } : t;
+        });
+      return { topics: filtered };
     },
   },
   {
@@ -367,6 +409,7 @@ const TOOLS: Tool[] = [
       "show is returned: the user's if they wrote one, otherwise the latest.",
     inputSchema: object({
       kind: oneOf([...ALL_INSIGHT_KINDS], 'Only reports or reflections of this kind.'),
+      scope: SCOPE_FILTER,
       from: FILTER.from,
       to: FILTER.to,
       limit: integer('Reports returned. Default 5, at most 50.'),
@@ -377,6 +420,7 @@ const TOOLS: Tool[] = [
       const limit = args.textLimit ?? 2000;
       const insights = listInsights(db, {
         kind: args.kind,
+        scope: args.scope,
         from: args.from === undefined ? undefined : parseTime(args.from, timezone),
         to: args.to === undefined ? undefined : parseTime(args.to, timezone),
         limit: Math.min(args.limit ?? 5, 50),
@@ -395,12 +439,20 @@ const TOOLS: Tool[] = [
     name: 'upsert_topic',
     description:
       'Creates a topic, or changes one (at most 3 nesting levels). Without id: returns the topic with this name under this ' +
-      'parent, creating it if there is none. With id: renames it, moves it or changes its status.',
+      'parent, creating it if there is none. With id: renames it, moves it, changes its status, or sets its work/personal scope ' +
+      '(never modifies a user-locked source="user" topic unless source="user").',
     inputSchema: object({
       id: string('The topic to change.'),
       name: string('Topic name.'),
       parentId: { type: ['string', 'null'], description: 'Parent topic id. null: top level.' },
       status: oneOf(['active', 'done', 'stalled', 'archived'], 'Default for a new topic: active.'),
+      scope: {
+        type: ['string', 'null'],
+        enum: ['work', 'personal', null],
+        description:
+          'Work/personal scope for this topic ("work" | "personal" | null; child topics inherit from ancestors). ' +
+          'When Work/Personal separation is enabled, set this on clear top-level work or personal domains and leave unset when ambiguous.',
+      },
       source: SOURCE,
     }),
     run(args, { db, engine }) {
@@ -409,6 +461,7 @@ const TOOLS: Tool[] = [
         name: args.name,
         parentId: args.parentId,
         status: args.status,
+        ...(args.scope !== undefined ? { scope: args.scope } : {}),
         source: args.source ?? 'model',
         engine,
       });
@@ -517,7 +570,8 @@ const TOOLS: Tool[] = [
     description:
       'Sets which topics sessions belong to. For each session give its complete set of links: ' +
       'earlier automatic links of that session are replaced. A session the user linked by hand ' +
-      'is left alone. Returns a runId per session for undo_run.',
+      'is left alone. Pass ignore=true (with links=[]) ONLY for unmistakably empty/broken 1-turn noise ' +
+      'or 10-second throwaway lookups — reversible via undo_run and never overrides user-restored sessions. Returns a runId per session for undo_run.',
     inputSchema: object(
       {
         sessions: {
@@ -533,6 +587,11 @@ const TOOLS: Tool[] = [
                   { topicId: string('A topic id.'), ...SPAN, reason: string('Why, in a sentence.') },
                   ['topicId'],
                 ),
+              },
+              ignore: {
+                type: 'boolean',
+                description:
+                  'Set true ONLY for unmistakably empty/broken 1-turn noise or 10-second throwaway lookups. Never ignore real work or personal chats.',
               },
             },
             ['sessionId', 'links'],
@@ -588,6 +647,7 @@ const TOOLS: Tool[] = [
     inputSchema: object(
       {
         kind: oneOf([...WRITABLE_INSIGHT_KINDS], 'What period or reflection lens the insight covers.'),
+        scope: oneOf(['all', 'work', 'personal'], 'Which scope this report/insight covers. Default: all.'),
         periodStart: string('Start of the period: a date or a date-time.'),
         periodEnd: string('End of the period, not included.'),
         body: string('The report, in Markdown.'),
@@ -605,6 +665,7 @@ const TOOLS: Tool[] = [
     run(args, { db, timezone, engine }) {
       return writeInsight(db, {
         kind: args.kind,
+        scope: args.scope ?? 'all',
         periodStart: parseTime(args.periodStart, timezone),
         periodEnd: parseTime(args.periodEnd, timezone),
         body: args.body,
@@ -641,9 +702,20 @@ export interface McpServer {
   handle(message: unknown): Json | null;
 }
 
-export function createMcpServer(db: DatabaseSync, opts: { timezone: string }): McpServer {
+export function createMcpServer(
+  db: DatabaseSync,
+  opts: { timezone: string; configPath?: string; scopeConfig?: ScopeConfig },
+): McpServer {
   /** Set by `initialize`: the connection then speaks a legacy revision. */
   let legacyClient: { name: unknown } | null = null;
+  const readLiveScopeConfig = (): ScopeConfig => {
+    if (opts.scopeConfig) return opts.scopeConfig;
+    try {
+      return resolvedScopeConfig(loadConfig(opts.configPath));
+    } catch {
+      return { defaultScope: 'none', rules: [] };
+    }
+  };
 
   return {
     handle(message) {
@@ -729,6 +801,7 @@ export function createMcpServer(db: DatabaseSync, opts: { timezone: string }): M
             db,
             timezone,
             engine: `mcp:${typeof client === 'string' ? client : 'unknown'}`,
+            scopeConfig: readLiveScopeConfig(),
           });
           return reply({
             resultType: 'complete',

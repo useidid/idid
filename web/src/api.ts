@@ -10,9 +10,24 @@ declare global {
 
 export type Agent = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'dsh' | 'pi' | string;
 export type TopicStatus = 'active' | 'done' | 'stalled' | 'archived';
+export type WorkScope = 'work' | 'personal';
+export type ScopeFilter = 'all' | WorkScope;
+export type DefaultWorkScope = 'none' | WorkScope;
+export type ScopeOrigin = 'manual' | 'topic' | 'rule_repo' | 'rule_cwd' | 'rule_host' | 'default' | 'none';
+export type ScopeRule = { scope: WorkScope } & ({ host: string } | { cwd: string } | { repoUrl: string });
+export interface ScopeConfig {
+  enabled?: boolean;
+  defaultScope: DefaultWorkScope;
+  rules: ScopeRule[];
+}
+export interface ResolvedSessionScope {
+  scope: WorkScope | null;
+  origin: ScopeOrigin;
+  reason: string | null;
+}
 export type Source = 'rule' | 'model' | 'user';
 export type ReadMode = 'human_only' | 'dialogue' | 'full_progress';
-export type CliRunnerId = 'codex' | 'claude' | 'agy';
+export type CliRunnerId = 'codex' | 'claude' | 'agy' | 'opencode' | 'pi' | 'dsh';
 export type CliRunnerKind = 'auto' | CliRunnerId;
 export type AutoClassifySchedule = 'off' | 'every_6h' | 'daily_22' | 'weekly_fri_18';
 export type ReflectionInsightKind =
@@ -104,11 +119,14 @@ export interface Topic {
   parentId: string | null;
   name: string;
   status: TopicStatus;
+  scope?: WorkScope | null;
   source: Source;
   createdAt: number;
 }
 
 export interface TopicTreeNode extends Topic {
+  effectiveScope?: WorkScope | null;
+  inheritedScopeFrom?: string | null;
   depth: number;
   directSessions: number;
   totalSessions: number;
@@ -315,6 +333,8 @@ export interface UnclassifiedResponse {
 
 export interface TopicDetailResponse {
   topic: Topic;
+  effectiveScope?: WorkScope | null;
+  inheritedScopeFrom?: string | null;
   breadcrumbs: { id: string; name: string }[];
   progress: TopicProgressRecord | null;
   children: {
@@ -365,6 +385,11 @@ export interface SessionReadResponse {
     title: string | null;
     project: string | null;
     gitBranch: string | null;
+    manualScope?: WorkScope | null;
+    resolvedScope?: ResolvedSessionScope;
+    ignored?: boolean;
+    ignoredSource?: Source | null;
+    ignoredAt?: number | null;
   };
   turns: {
     id: string;
@@ -416,6 +441,7 @@ export interface SearchHit {
 export interface InsightItem {
   id: string;
   kind: InsightKind;
+  scope?: ScopeFilter;
   periodStart: number;
   periodEnd: number;
   body: string;
@@ -583,6 +609,20 @@ export interface SyncProgressState {
   finishedAt: number | null;
 }
 
+export interface IgnoredSessionItem {
+  id: string;
+  title: string | null;
+  agent: Agent;
+  host: string;
+  project: string | null;
+  startedAt: number;
+  lastActiveAt: number;
+  ownTurns: number;
+  firstInput: string | null;
+  ignoredSource: Source | null;
+  ignoredAt: number | null;
+}
+
 export interface SourcesResponse {
   configPath: string;
   repoDir?: string;
@@ -603,6 +643,9 @@ export interface SourcesResponse {
   }[];
   sshAliases: string[];
   projects: { project: string; cwd: string | null; repoUrl: string | null; sessions: number; textStored: boolean }[];
+  ignoredSessions?: IgnoredSessionItem[];
+  scope?: ScopeConfig;
+  hasScopeConfig?: boolean;
   mcpInstallCommand?: string;
   mcpConfigExample: Record<string, unknown>;
   syncing: boolean;
@@ -648,7 +691,15 @@ const localTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 export const api = {
   overview: (
-    params: { from: number | 'all'; to: number; gap: number; groupBy: 'topic' | 'repo'; agent?: string; compact?: boolean },
+    params: {
+      from: number | 'all';
+      to: number;
+      gap: number;
+      groupBy: 'topic' | 'repo';
+      agent?: string;
+      scope?: ScopeFilter;
+      compact?: boolean;
+    },
     signal?: AbortSignal,
   ) => {
     const q = new URLSearchParams({
@@ -659,20 +710,26 @@ export const api = {
       tz: localTz(),
     });
     if (params.agent) q.set('agent', params.agent);
+    if (params.scope && params.scope !== 'all') q.set('scope', params.scope);
     if (params.compact) q.set('compact', '1');
     return request<OverviewResponse>(`/api/overview?${q}`, { signal });
   },
-  heatmap: (params: { weeks?: number; gap: number; agent?: string } = { gap: 10 }, signal?: AbortSignal) => {
+  heatmap: (
+    params: { weeks?: number; gap: number; agent?: string; scope?: ScopeFilter } = { gap: 10 },
+    signal?: AbortSignal,
+  ) => {
     const q = new URLSearchParams({
       weeks: String(params.weeks ?? 12),
       gap: String(params.gap),
       tz: localTz(),
     });
     if (params.agent) q.set('agent', params.agent);
+    if (params.scope && params.scope !== 'all') q.set('scope', params.scope);
     return request<HeatmapResponse>(`/api/stats/heatmap?${q}`, { signal });
   },
-  todayPulse: (gap: number, signal?: AbortSignal) => {
+  todayPulse: (gap: number, signal?: AbortSignal, scope?: ScopeFilter) => {
     const q = new URLSearchParams({ gap: String(gap), tz: localTz() });
+    if (scope && scope !== 'all') q.set('scope', scope);
     return request<TodayPulseResponse>(`/api/today-pulse?${q}`, { signal });
   },
   calendar: (
@@ -683,6 +740,7 @@ export const api = {
       gap: number;
       groupBy: 'topic' | 'repo';
       agent?: string;
+      scope?: ScopeFilter;
     },
     signal?: AbortSignal,
   ) => {
@@ -695,6 +753,7 @@ export const api = {
       tz: localTz(),
     });
     if (params.agent) q.set('agent', params.agent);
+    if (params.scope && params.scope !== 'all') q.set('scope', params.scope);
     return request<CalendarResponse>(`/api/calendar?${q}`, { signal });
   },
   unclassified: (
@@ -725,12 +784,22 @@ export const api = {
     if (params.agent) q.set('agent', params.agent);
     return request<UnclassifiedResponse>(`/api/unclassified?${q}`);
   },
-  topics: () => request<{ roots: TopicTreeNode[]; flat: Topic[] }>('/api/topics'),
-  createTopic: (body: { name: string; parentId?: string | null }) =>
+  topics: (scope?: ScopeFilter) => {
+    const q = scope && scope !== 'all' ? `?scope=${scope}` : '';
+    return request<{ roots: TopicTreeNode[]; flat: Topic[] }>(`/api/topics${q}`);
+  },
+  createTopic: (body: { name: string; parentId?: string | null; scope?: WorkScope | null }) =>
     request<{ topic: Topic }>('/api/topics', { method: 'POST', body: JSON.stringify(body) }),
   updateTopic: (
     id: string,
-    body: { name?: string; parentId?: string | null; status?: TopicStatus; unlock?: boolean; source?: 'model' | 'user' },
+    body: {
+      name?: string;
+      parentId?: string | null;
+      status?: TopicStatus;
+      scope?: WorkScope | null;
+      unlock?: boolean;
+      source?: 'model' | 'user';
+    },
   ) =>
     request<{ topic: Topic }>(`/api/topics/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   unlockTopic: (id: string) =>
@@ -772,12 +841,35 @@ export const api = {
       `/api/topics/${encodeURIComponent(id)}/progress`,
       { method: 'PATCH', body: JSON.stringify({ unlock: true }) },
     ),
-  topicDetail: (id: string) => request<TopicDetailResponse>(`/api/topics/${encodeURIComponent(id)}`),
+  topicDetail: (id: string, scope?: ScopeFilter) => {
+    const q = scope && scope !== 'all' ? `?scope=${scope}` : '';
+    return request<TopicDetailResponse>(`/api/topics/${encodeURIComponent(id)}${q}`);
+  },
   session: (id: string, mode: ReadMode, startTurnId?: string | null) => {
     const q = new URLSearchParams({ mode });
     if (startTurnId) q.set('startTurnId', startTurnId);
     return request<SessionReadResponse>(`/api/sessions/${encodeURIComponent(id)}?${q}`);
   },
+  setSessionScope: (sessionId: string, scope: WorkScope | null) =>
+    request<{
+      sessionId: string;
+      manualScope: WorkScope | null;
+      resolvedScope: ResolvedSessionScope;
+      hasScopeConfig: boolean;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/scope`, {
+      method: 'PUT',
+      body: JSON.stringify({ scope }),
+    }),
+  setSessionIgnore: (sessionId: string, ignored: boolean) =>
+    request<{
+      sessionId: string;
+      ignored: boolean;
+      ignoredSource: Source | null;
+      ignoredAt: number | null;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/ignore`, {
+      method: 'PUT',
+      body: JSON.stringify({ ignored }),
+    }),
   assignSessionTopic: (sessionId: string, topicId: string | null, reason?: string) =>
     request<{ result: unknown }>(`/api/sessions/${encodeURIComponent(sessionId)}/topic`, {
       method: 'PUT',
@@ -788,9 +880,18 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ unlock: true }),
     }),
-  search: (q: string) => request<{ query: string; hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=25`),
-  insights: (kind?: InsightKind, signal?: AbortSignal) =>
-    request<{ insights: InsightItem[] }>(`/api/insights${kind ? `?kind=${kind}` : ''}`, { signal }),
+  search: (q: string, scope?: ScopeFilter) => {
+    const qs = new URLSearchParams({ q, limit: '25' });
+    if (scope && scope !== 'all') qs.set('scope', scope);
+    return request<{ query: string; hits: SearchHit[] }>(`/api/search?${qs}`);
+  },
+  insights: (kind?: InsightKind, signal?: AbortSignal, scope?: ScopeFilter) => {
+    const qs = new URLSearchParams();
+    if (kind) qs.set('kind', kind);
+    if (scope && scope !== 'all') qs.set('scope', scope);
+    const suffix = qs.toString();
+    return request<{ insights: InsightItem[] }>(`/api/insights${suffix ? `?${suffix}` : ''}`, { signal });
+  },
   saveInsightEdit: (id: string, body: string) =>
     request<{ insight: InsightItem }>(`/api/insights/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -807,6 +908,7 @@ export const api = {
       focus?: string;
       lang?: 'zh' | 'en';
       force?: boolean;
+      scope?: ScopeFilter;
       model?: string | null;
       effort?: string | null;
     },
@@ -825,6 +927,7 @@ export const api = {
       focus?: string;
       lang?: 'zh' | 'en';
       force?: boolean;
+      scope?: ScopeFilter;
       cli?: CliRunnerKind;
       model?: string | null;
       effort?: string | null;
@@ -846,6 +949,8 @@ export const api = {
       totalSessions?: number;
       classifiedSessions?: number;
       syncState?: SyncProgressState;
+      scope?: ScopeConfig;
+      hasScopeConfig?: boolean;
     }>('/api/runners'),
   runnerModels: (id: CliRunnerId, opts?: { fast?: boolean }) =>
     request<RunnerModelsResponse>(
@@ -920,6 +1025,16 @@ export const api = {
     request<{ removed: number; emptied: number }>('/api/config/privacy', {
       method: 'PATCH',
       body: JSON.stringify({ rule }),
+    }),
+  updateScopeConfig: (body: {
+    enabled?: boolean;
+    defaultScope?: DefaultWorkScope;
+    rules?: ScopeRule[];
+    rule?: { host?: string; cwd?: string; repoUrl?: string; scope: WorkScope | 'default' | null };
+  }) =>
+    request<{ scope: ScopeConfig; hasScopeConfig: boolean }>('/api/config/scope', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
     }),
   redactPreview: (text: string) =>
     request<{ redacted: string; changed: boolean }>('/api/redact/preview', {

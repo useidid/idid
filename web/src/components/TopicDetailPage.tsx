@@ -24,7 +24,7 @@ import {
   shortProject,
   stripMarkdown,
 } from '../api.ts';
-import type { Topic, TopicDetailResponse, TopicStatus } from '../api.ts';
+import type { ScopeFilter, Topic, TopicDetailResponse, TopicStatus, WorkScope } from '../api.ts';
 import { buildTopicHandoff } from '../handoff.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentMark, TopicGlyph, getAgentMeta } from './AgentBadge.tsx';
@@ -32,6 +32,7 @@ import { MacSelect } from './MacSelect.tsx';
 
 interface TopicDetailPageProps {
   topicId: string;
+  workScope?: ScopeFilter;
   refreshKey: number;
   allTopics: Topic[];
   demoMode?: boolean;
@@ -81,6 +82,7 @@ function depthOf(allTopics: Topic[], id: string): number {
 
 export function TopicDetailPage({
   topicId,
+  workScope = 'all',
   refreshKey,
   allTopics,
   demoMode = false,
@@ -122,7 +124,7 @@ export function TopicDetailPage({
     setExpandFiles(false);
     setModalMode('none');
     api
-      .topicDetail(topicId)
+      .topicDetail(topicId, workScope)
       .then((res) => {
         if (!alive) return;
         setDetail(res);
@@ -142,7 +144,7 @@ export function TopicDetailPage({
     return () => {
       alive = false;
     };
-  }, [topicId, refreshKey, lang, onToast]);
+  }, [topicId, workScope, refreshKey, lang, onToast]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -245,6 +247,24 @@ export function TopicDetailPage({
       await api.updateTopic(topic.id, { status });
       onTopicChanged();
       onToast(bi(`状态已切换为「${statusLabel(status)}」`, `Status changed to ${statusLabel(status)}`));
+    } catch (err) {
+      onToast((err as Error).message);
+    }
+  };
+
+  const handleScopeChange = async (val: string) => {
+    if (guardDemoWrite()) return;
+    const scope: WorkScope | null = val === 'work' || val === 'personal' ? val : null;
+    try {
+      await api.updateTopic(topic.id, { scope });
+      onTopicChanged();
+      onToast(
+        scope === 'work'
+          ? bi('已标记为「工作」事情', 'Marked topic as Work')
+          : scope === 'personal'
+            ? bi('已标记为「个人」事情', 'Marked topic as Personal')
+            : bi('已恢复跟随上级 / 默认规则', 'Topic scope reset to inherit'),
+      );
     } catch (err) {
       onToast((err as Error).message);
     }
@@ -555,6 +575,32 @@ export function TopicDetailPage({
               { value: 'done', label: statusLabel('done') },
               { value: 'stalled', label: statusLabel('stalled') },
               { value: 'archived', label: statusLabel('archived') },
+            ]}
+          />
+
+          <MacSelect
+            value={topic.scope ?? ''}
+            onChange={(val) => void handleScopeChange(val)}
+            ariaLabel={bi('事情归属（工作/个人）', 'Topic scope (Work/Personal)')}
+            title={
+              detail.inheritedScopeFrom
+                ? bi(`当前继承自「${detail.inheritedScopeFrom}」`, `Inheriting from "${detail.inheritedScopeFrom}"`)
+                : bi('标记整个事情为工作或个人', 'Mark this topic as Work or Personal')
+            }
+            menuMinWidth={136}
+            options={[
+              {
+                value: '',
+                label:
+                  detail.inheritedScopeFrom && detail.effectiveScope
+                    ? bi(
+                        `继承（${detail.effectiveScope === 'personal' ? '个人' : '工作'}）`,
+                        `Inherit (${detail.effectiveScope === 'personal' ? 'Personal' : 'Work'})`,
+                      )
+                    : bi('归属：未设', 'Scope: None'),
+              },
+              { value: 'work', label: bi('工作', 'Work') },
+              { value: 'personal', label: bi('个人', 'Personal') },
             ]}
           />
 

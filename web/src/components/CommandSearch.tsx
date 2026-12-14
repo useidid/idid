@@ -1,18 +1,19 @@
 import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { api, stripMarkdown } from '../api.ts';
-import type { SearchHit } from '../api.ts';
+import type { ScopeFilter, SearchHit } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentMark, getAgentMeta } from './AgentBadge.tsx';
 
 interface CommandSearchProps {
   open: boolean;
+  workScope?: ScopeFilter;
   onClose: () => void;
   onSelectTopic: (topicId: string) => void;
   onOpenSession: (sessionId: string, turnId: string | null) => void;
 }
 
-export function CommandSearch({ open, onClose, onSelectTopic, onOpenSession }: CommandSearchProps) {
+export function CommandSearch({ open, workScope = 'all', onClose, onSelectTopic, onOpenSession }: CommandSearchProps) {
   const { bi } = useI18n();
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -33,7 +34,7 @@ export function CommandSearch({ open, onClose, onSelectTopic, onOpenSession }: C
     setLoading(true);
     const timer = setTimeout(() => {
       api
-        .search(q)
+        .search(q, workScope)
         .then((res) => {
           if (alive) setHits(res.hits);
         })
@@ -48,7 +49,7 @@ export function CommandSearch({ open, onClose, onSelectTopic, onOpenSession }: C
       alive = false;
       clearTimeout(timer);
     };
-  }, [open, query]);
+  }, [open, query, workScope]);
 
   if (!open) return null;
 

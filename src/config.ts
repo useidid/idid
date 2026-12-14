@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { InputError } from './errors.ts';
-import type { Agent } from './types.ts';
+import type { Agent, DefaultWorkScope, WorkScope } from './types.ts';
 
 export const AGENTS: Agent[] = ['claude-code', 'codex', 'antigravity', 'opencode', 'dsh', 'pi'];
 
@@ -115,6 +115,22 @@ export type PrivacyLevel = 'ignore' | 'stats_only';
 /** Applies to sessions run in `cwd` or below it, or in a repository whose URL starts with `repoUrl`. */
 export type PrivacyRule = { level: PrivacyLevel } & ({ cwd: string } | { repoUrl: string });
 
+/** Assigns a work/personal scope to sessions matching a host, directory prefix, or repoUrl prefix. */
+export type ScopeRule = { scope: WorkScope } & ({ host: string } | { cwd: string } | { repoUrl: string });
+
+export interface ScopeConfig {
+  /** Explicit master toggle for Work / Personal separation. Omitted in legacy configs (auto-inferred from rules/tags). */
+  enabled?: boolean;
+  /** Fallback scope when no manual override, topic tag, or host/path/repo rule matches. */
+  defaultScope: DefaultWorkScope;
+  rules: ScopeRule[];
+}
+
+export const DEFAULT_SCOPE_CONFIG: ScopeConfig = {
+  defaultScope: 'none',
+  rules: [],
+};
+
 export interface Host {
   /** The label its sessions are stored under. */
   name: string;
@@ -127,7 +143,7 @@ export interface Host {
   enabled?: boolean;
 }
 
-export const CLI_RUNNERS = ['codex', 'claude', 'agy'] as const;
+export const CLI_RUNNERS = ['codex', 'claude', 'agy', 'opencode', 'pi', 'dsh'] as const;
 export type CliRunnerId = (typeof CLI_RUNNERS)[number];
 export type CliRunnerKind = 'auto' | CliRunnerId;
 export type AutoClassifySchedule = 'off' | 'every_6h' | 'daily_22' | 'weekly_fri_18';
@@ -164,8 +180,18 @@ export interface Config {
   /** null: none configured, which means this machine alone. */
   hosts: Host[] | null;
   privacy: PrivacyRule[];
+  scope?: ScopeConfig;
   runner?: RunnerConfig;
   schedule?: ScheduleConfig;
+}
+
+export function resolvedScopeConfig(config: Config): ScopeConfig {
+  if (!config.scope) return { defaultScope: 'none', rules: [] };
+  return {
+    ...(config.scope.enabled !== undefined ? { enabled: config.scope.enabled } : {}),
+    defaultScope: config.scope.defaultScope ?? 'none',
+    rules: [...config.scope.rules],
+  };
 }
 
 export function resolvedRunnerConfig(config: Config): RunnerConfig {
@@ -304,8 +330,39 @@ function scheduleConfig(value: unknown, at: string): ScheduleConfig {
   };
 }
 
+function scopeRule(value: unknown, at: string): ScopeRule {
+  const given = object(value, at, ['scope', 'host', 'cwd', 'repoUrl']);
+  const scope = oneOf(given.scope, `${at}.scope`, ['work', 'personal'] as const);
+  const count = Number(given.host !== undefined) + Number(given.cwd !== undefined) + Number(given.repoUrl !== undefined);
+  if (count !== 1) {
+    throw new InputError(`${at}: give exactly one of host, cwd, or repoUrl`);
+  }
+  if (given.host !== undefined) return { scope, host: text(given.host, `${at}.host`, NAME) };
+  if (given.repoUrl !== undefined) return { scope, repoUrl: text(given.repoUrl, `${at}.repoUrl`) };
+  const rawCwd = text(given.cwd, `${at}.cwd`);
+  if (!isAbsoluteAnyPath(rawCwd)) {
+    throw new InputError(`${at}.cwd: "${rawCwd}" is not allowed here`);
+  }
+  return { scope, cwd: normalizePrivacyCwd(rawCwd) };
+}
+
+function scopeConfig(value: unknown, at: string): ScopeConfig {
+  const given = object(value, at, ['enabled', 'defaultScope', 'rules']);
+  const enabled = given.enabled === undefined ? undefined : bool(given.enabled, `${at}.enabled`);
+  const defaultScope =
+    given.defaultScope === undefined
+      ? 'none'
+      : oneOf(given.defaultScope, `${at}.defaultScope`, ['none', 'work', 'personal'] as const);
+  const rules = list(given.rules ?? [], `${at}.rules`).map((each, i) => scopeRule(each, `${at}.rules[${i}]`));
+  return {
+    ...(enabled !== undefined ? { enabled } : {}),
+    defaultScope,
+    rules,
+  };
+}
+
 export function parseConfig(value: unknown): Config {
-  const given = object(value, 'config', ['hosts', 'privacy', 'runner', 'schedule']);
+  const given = object(value, 'config', ['hosts', 'privacy', 'scope', 'runner', 'schedule']);
   const hosts =
     given.hosts === undefined ? null : list(given.hosts, 'config.hosts').map((each, i) => host(each, `config.hosts[${i}]`));
   const names = hosts?.map((each) => each.name) ?? [];
@@ -315,6 +372,7 @@ export function parseConfig(value: unknown): Config {
     hosts,
     privacy: list(given.privacy ?? [], 'config.privacy').map((each, i) => privacyRule(each, `config.privacy[${i}]`)),
   };
+  if (given.scope !== undefined) parsed.scope = scopeConfig(given.scope, 'config.scope');
   if (given.runner !== undefined) parsed.runner = runnerConfig(given.runner, 'config.runner');
   if (given.schedule !== undefined) parsed.schedule = scheduleConfig(given.schedule, 'config.schedule');
   return parsed;
@@ -347,6 +405,16 @@ export function saveConfig(path: string | undefined, config: Config): Config {
       ...(Object.keys(h.roots).length > 0 ? { roots: h.roots } : {}),
       ...(h.enabled === false ? { enabled: false } : {}),
     }));
+  }
+  if (
+    config.scope !== undefined &&
+    (config.scope.enabled !== undefined || config.scope.defaultScope !== 'none' || config.scope.rules.length > 0)
+  ) {
+    raw.scope = {
+      ...(config.scope.enabled !== undefined ? { enabled: config.scope.enabled } : {}),
+      defaultScope: config.scope.defaultScope,
+      rules: config.scope.rules,
+    };
   }
   if (config.runner !== undefined) raw.runner = config.runner;
   if (config.schedule !== undefined) raw.schedule = config.schedule;

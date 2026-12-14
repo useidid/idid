@@ -10,6 +10,7 @@ import type {
   ReportPeriodPreset,
   RunBatchMode,
   RunnerJob,
+  ScopeFilter,
   UnclassifiedRangeCounts,
 } from '../api.ts';
 import { useI18n } from '../i18n.ts';
@@ -92,7 +93,7 @@ const LAST_CHOICE_KEY = 'idid_last_confirmed_runner_v1';
 const MODEL_PREFS_KEY = 'idid_runner_model_prefs_v1';
 const CUSTOM_MODEL_SENTINEL = '__custom__';
 const FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const VALID_CLI_IDS = new Set<string>(['codex', 'claude', 'agy']);
+const VALID_CLI_IDS = new Set<string>(['codex', 'claude', 'agy', 'opencode', 'pi', 'dsh']);
 
 function loadSavedChoice(): RunnerChoice | null {
   try {
@@ -145,6 +146,7 @@ function modalJobConflict(
   runningJobs: RunnerJob[],
   pluginId: string,
   topicId?: string,
+  scope?: ScopeFilter,
   bi?: (zh: string, en: string) => string,
 ): string | null {
   const t = bi ?? ((zh: string) => zh);
@@ -155,12 +157,13 @@ function modalJobConflict(
     );
   }
   const isTree = (id: string) => id === 'auto-classify' || id === 'topic-consolidate';
+  const scopeSuffix = scope && scope !== 'all' ? `:${scope}` : '';
   const wantKey =
     isTree(pluginId)
       ? 'topic-tree'
       : pluginId === 'topic-progress'
         ? `topic-progress:${topicId ?? 'all'}`
-        : pluginId;
+        : `${pluginId}${scopeSuffix}`;
   for (const j of runningJobs) {
     if (isTree(pluginId) && isTree(j.pluginId)) {
       return t(
@@ -195,6 +198,8 @@ interface RunConfirmModalProps {
   request: RunRequest | null;
   plugins: PromptPlugin[];
   runningJobs: RunnerJob[];
+  workScope?: ScopeFilter;
+  hasScopeConfig?: boolean;
   syncing?: boolean;
   lastSyncAt?: number | null;
   onSyncNow?: () => Promise<void>;
@@ -208,6 +213,7 @@ interface RunConfirmModalProps {
       topicId?: string;
       topicName?: string;
       force?: boolean;
+      scope?: ScopeFilter;
       model?: string | null;
       effort?: string | null;
       mode?: RunBatchMode;
@@ -216,7 +222,14 @@ interface RunConfirmModalProps {
   ) => Promise<void>;
   onConfirmCopy: (
     pluginId: string,
-    opts: { from?: string; to?: string; topicId?: string; topicName?: string; force?: boolean },
+    opts: {
+      from?: string;
+      to?: string;
+      topicId?: string;
+      topicName?: string;
+      force?: boolean;
+      scope?: ScopeFilter;
+    },
   ) => Promise<void>;
 }
 
@@ -224,6 +237,8 @@ export function RunConfirmModal({
   request,
   plugins,
   runningJobs,
+  workScope = 'all',
+  hasScopeConfig = false,
   syncing = false,
   lastSyncAt = null,
   onSyncNow,
@@ -253,6 +268,8 @@ export function RunConfirmModal({
   const [syncingInline, setSyncingInline] = useState(false);
   const [batchMode, setBatchMode] = useState<RunBatchMode>('single');
   const [organizeTab, setOrganizeTab] = useState<'auto-classify' | 'topic-consolidate'>('auto-classify');
+  const [selectedScope, setSelectedScope] = useState<ScopeFilter>(workScope);
+  const [runnerHasScopeConfig, setRunnerHasScopeConfig] = useState(hasScopeConfig);
   const [showUninstalledRunners, setShowUninstalledRunners] = useState(false);
   const [copiedMcpInstall, setCopiedMcpInstall] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -309,12 +326,15 @@ export function RunConfirmModal({
     setUpdatedCounts(null);
     setBatchMode('single');
     setOrganizeTab(request.pluginId === 'topic-consolidate' ? 'topic-consolidate' : 'auto-classify');
+    setSelectedScope(workScope);
+    setRunnerHasScopeConfig(hasScopeConfig);
     setShowUninstalledRunners(false);
 
     const fetchers: Promise<unknown>[] = [
       api.runners().then((res) => {
         if (!alive) return;
         setRunners(res.detected);
+        if (typeof res.hasScopeConfig === 'boolean') setRunnerHasScopeConfig(res.hasScopeConfig);
         const saved = loadSavedChoice();
         if (saved === 'copy') {
           setChoice('copy');
@@ -356,53 +376,40 @@ export function RunConfirmModal({
     };
   }, [request]);
 
-  // Non-blocking model discovery for chosen CLI
+  // Non-blocking model discovery for chosen CLI (supports instant fallback + async refresh for agy/opencode/pi)
   useEffect(() => {
     if (!request || !choice || choice === 'copy') return;
     const cli = choice;
     let alive = true;
 
-    if (cli === 'agy') {
-      api
-        .runnerModels('agy', { fast: true })
-        .then((fastRes) => {
-          if (!alive) return;
-          setModelCache((prev) => ({
-            ...prev,
-            agy: { models: fastRes.models, loading: fastRes.loading },
-          }));
-          if (fastRes.loading) {
-            api
-              .runnerModels('agy')
-              .then((fullRes) => {
-                if (!alive) return;
-                setModelCache((prev) => ({
-                  ...prev,
-                  agy: { models: fullRes.models, loading: false },
-                }));
-              })
-              .catch(() => {
-                if (!alive) return;
-                setModelCache((prev) => ({
-                  ...prev,
-                  agy: { models: prev.agy?.models ?? fastRes.models, loading: false },
-                }));
-              });
-          }
-        })
-        .catch(() => {});
-    } else {
-      api
-        .runnerModels(cli)
-        .then((res) => {
-          if (!alive) return;
-          setModelCache((prev) => ({
-            ...prev,
-            [cli]: { models: res.models, loading: false },
-          }));
-        })
-        .catch(() => {});
-    }
+    api
+      .runnerModels(cli, { fast: true })
+      .then((fastRes) => {
+        if (!alive) return;
+        setModelCache((prev) => ({
+          ...prev,
+          [cli]: { models: fastRes.models, loading: fastRes.loading },
+        }));
+        if (fastRes.loading) {
+          api
+            .runnerModels(cli)
+            .then((fullRes) => {
+              if (!alive) return;
+              setModelCache((prev) => ({
+                ...prev,
+                [cli]: { models: fullRes.models, loading: false },
+              }));
+            })
+            .catch(() => {
+              if (!alive) return;
+              setModelCache((prev) => ({
+                ...prev,
+                [cli]: { models: prev[cli]?.models ?? fastRes.models, loading: false },
+              }));
+            });
+        }
+      })
+      .catch(() => {});
 
     return () => {
       alive = false;
@@ -445,15 +452,22 @@ export function RunConfirmModal({
           `${runningJobs.length} jobs are already running (max ${MAX_CONCURRENT_JOBS}). Wait for one to finish.`,
         );
       }
+      const scopeSuffix = selectedScope !== 'all' ? `:${selectedScope}` : '';
       const runnable = INSIGHT_PLUGIN_OPTIONS.filter(
-        (opt) => !runningJobs.some((j) => (j.targetKey ?? j.pluginId) === opt.id),
+        (opt) => !runningJobs.some((j) => (j.targetKey ?? j.pluginId) === `${opt.id}${scopeSuffix}`),
       );
       if (runnable.length === 0) {
         return bi('全部 4 个洞察视角已在运行中', 'All 4 insight perspectives are already running.');
       }
       return null;
     }
-    return modalJobConflict(runningJobs, activePluginId, request.topicId, bi);
+    return modalJobConflict(
+      runningJobs,
+      activePluginId,
+      request.topicId,
+      isReportModal || isMirror ? selectedScope : undefined,
+      bi,
+    );
   })();
 
   const handleInlineSync = async () => {
@@ -535,6 +549,13 @@ export function RunConfirmModal({
   const forceProgress = Boolean(isTopicProgress && request.hasManualProgress);
   const activeInsightOpt = INSIGHT_PLUGIN_OPTIONS.find((o) => o.id === insightTab) ?? INSIGHT_PLUGIN_OPTIONS[0];
 
+  const selectedScopeTag =
+    selectedScope === 'work'
+      ? bi('（仅工作）', ' (Work only)')
+      : selectedScope === 'personal'
+        ? bi('（仅个人）', ' (Personal only)')
+        : '';
+
   const scopeDesc = isClassify
     ? selectedCount !== null
       ? selectedCount === 0
@@ -557,8 +578,8 @@ export function RunConfirmModal({
         )
     : isConsolidate
       ? bi(
-          '合并重复、拆开混杂、调整层级并刷新各事情进展（只读各事情摘要，低消耗）。',
-          'Merge duplicates, split mixed topics, tidy hierarchy, and refresh progress (reads topic summaries only).',
+          '只整理已归类的事情：合并重复、调整层级、刷新进展；开启「工作 / 个人」区分后也会顺手补标历史事情归属。未归类对话请切到「归类新对话」。',
+          'Reorganizes existing topics only: merges duplicates, tidies hierarchy, and refreshes progress (and auto-tags Work/Personal when enabled). For unclassified sessions, switch to Classify New.',
         )
       : isTopicProgress
         ? bi(
@@ -568,18 +589,18 @@ export function RunConfirmModal({
         : isMirror
           ? insightScope === 'all'
             ? bi(
-                `分析范围：${rangeText}。并行生成全部 4 个复盘视角（习惯与规则、时间与投入、决策与取舍、卡点与作息），各自独立入库。`,
-                `Range: ${rangeText}. Runs all 4 review perspectives in parallel (Habits & Rules, Time & Focus, Decisions & Trade-offs, Blockers & Habits).`,
+                `分析范围：${rangeText}${selectedScopeTag}。并行生成全部 4 个复盘视角（习惯与规则、时间与投入、决策与取舍、卡点与作息），各自独立入库。`,
+                `Range: ${rangeText}${selectedScopeTag}. Runs all 4 review perspectives in parallel (Habits & Rules, Time & Focus, Decisions & Trade-offs, Blockers & Habits).`,
               )
             : bi(
-                `分析范围：${rangeText}。${activeInsightOpt.zhDesc}`,
-                `Range: ${rangeText}. ${activeInsightOpt.enDesc}`,
+                `分析范围：${rangeText}${selectedScopeTag}。${activeInsightOpt.zhDesc}`,
+                `Range: ${rangeText}${selectedScopeTag}. ${activeInsightOpt.enDesc}`,
               )
           : isReportModal && reportRange
             ? reportRange.valid
               ? bi(
-                  `将汇总 ${rangeText}（共 ${reportRange.days} 天）的对话与统计，生成「${reportKindLabel}」。`,
-                  `Will summarize sessions and stats from ${rangeText} (${reportRange.days} ${reportRange.days === 1 ? 'day' : 'days'}) into a ${reportKindLabel} report.`,
+                  `将汇总 ${rangeText}${selectedScopeTag}（共 ${reportRange.days} 天）的对话与统计，生成「${reportKindLabel}」。`,
+                  `Will summarize sessions and stats from ${rangeText}${selectedScopeTag} (${reportRange.days} ${reportRange.days === 1 ? 'day' : 'days'}) into a ${reportKindLabel} report.`,
                 )
               : bi(
                   '请先调整开始和结束日期，确保开始日期不晚于结束日期。',
@@ -684,6 +705,7 @@ export function RunConfirmModal({
         ...(request.topicId ? { topicId: request.topicId } : {}),
         ...(request.topicName ? { topicName: request.topicName } : {}),
         ...(forceProgress ? { force: true } : {}),
+        ...(isReportModal || isMirror ? { scope: selectedScope } : {}),
       };
       if (choice === 'copy') {
         await onConfirmCopy(activePluginId, baseOpts);
@@ -975,6 +997,33 @@ export function RunConfirmModal({
                   {bi('开始日期不能晚于结束日期', 'Start date must be on or before end date')}
                 </div>
               )}
+            </div>
+          )}
+
+          {(isReportModal || isMirror) && (hasScopeConfig || runnerHasScopeConfig || workScope !== 'all') && (
+            <div data-testid="run-scope-picker" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>
+                {bi('对话范围', 'Session Scope')}
+              </div>
+              <div className="mac-seg" style={{ width: '100%' }}>
+                {(
+                  [
+                    ['all', bi('全部', 'All')],
+                    ['work', bi('仅工作', 'Work only')],
+                    ['personal', bi('仅个人', 'Personal only')],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`mac-seg-btn ${selectedScope === val ? 'on' : ''}`}
+                    style={{ flex: 1, height: 28 }}
+                    onClick={() => setSelectedScope(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 

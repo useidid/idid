@@ -17,7 +17,12 @@ CREATE TABLE sessions (
   repo_url     TEXT,
   git_branch   TEXT,
   title        TEXT,
-  extra        TEXT
+  extra          TEXT,
+  manual_scope   TEXT,              -- work | personal | null (user override)
+  ignored        INTEGER NOT NULL DEFAULT 0,  -- 1 = muted/hidden from views, stats, search, reports, MCP
+  ignored_source TEXT,              -- user | model | null ('user' with ignored=0 protects from AI re-ignore)
+  ignored_at     INTEGER,
+  ignored_run_id TEXT
 );
 CREATE INDEX sessions_parent ON sessions (parent_id);
 
@@ -72,6 +77,7 @@ CREATE TABLE topics (
   parent_id  TEXT REFERENCES topics(id),
   name       TEXT NOT NULL,
   status     TEXT NOT NULL DEFAULT 'active',  -- active | done | archived
+  scope      TEXT,                            -- work | personal | null
   source     TEXT NOT NULL,                   -- rule | model | user
   created_at INTEGER NOT NULL
 );
@@ -118,6 +124,7 @@ CREATE INDEX annotations_session ON annotations (session_id, kind);
 CREATE TABLE insights (
   id           TEXT PRIMARY KEY,
   kind         TEXT NOT NULL,   -- daily | weekly | monthly
+  scope        TEXT NOT NULL DEFAULT 'all', -- all | work | personal
   period_start INTEGER NOT NULL,
   period_end   INTEGER NOT NULL,
   body         TEXT NOT NULL,
@@ -229,6 +236,7 @@ CREATE INDEX IF NOT EXISTS turns_session_bounds ON turns (session_id, started_at
 CREATE INDEX IF NOT EXISTS turns_human_started ON turns (started_at, session_id, id) WHERE initiator = 'human';
 CREATE INDEX IF NOT EXISTS turns_interrupted_ended ON turns (ended_at, session_id, id) WHERE status = 'interrupted' AND ended_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_kind ON sessions (kind, id);
+CREATE INDEX IF NOT EXISTS sessions_ignored ON sessions (ignored, kind, id);
 CREATE TABLE IF NOT EXISTS stalled_dismissals (
   topic_id                 TEXT PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
   dismissed_last_active_at INTEGER NOT NULL,
@@ -250,11 +258,35 @@ export function openDatabase(path: string): DatabaseSync {
       throw new Error(`${path} has schema version ${version}, this build expects ${SCHEMA_VERSION}`);
     } else {
       try {
-        db.exec(PERF_INDEXES_SQL);
         const runCols = all<{ name: string }>(db, 'PRAGMA table_info(runs)');
         if (!runCols.some((c) => c.name === 'meta')) {
           db.exec('ALTER TABLE runs ADD COLUMN meta TEXT');
         }
+        const sessionCols = all<{ name: string }>(db, 'PRAGMA table_info(sessions)');
+        if (!sessionCols.some((c) => c.name === 'manual_scope')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN manual_scope TEXT');
+        }
+        if (!sessionCols.some((c) => c.name === 'ignored')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!sessionCols.some((c) => c.name === 'ignored_source')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN ignored_source TEXT');
+        }
+        if (!sessionCols.some((c) => c.name === 'ignored_at')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN ignored_at INTEGER');
+        }
+        if (!sessionCols.some((c) => c.name === 'ignored_run_id')) {
+          db.exec('ALTER TABLE sessions ADD COLUMN ignored_run_id TEXT');
+        }
+        const topicCols = all<{ name: string }>(db, 'PRAGMA table_info(topics)');
+        if (!topicCols.some((c) => c.name === 'scope')) {
+          db.exec('ALTER TABLE topics ADD COLUMN scope TEXT');
+        }
+        const insightCols = all<{ name: string }>(db, 'PRAGMA table_info(insights)');
+        if (!insightCols.some((c) => c.name === 'scope')) {
+          db.exec("ALTER TABLE insights ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'");
+        }
+        db.exec(PERF_INDEXES_SQL);
       } catch {
         // ignore if opened on a read-only database
       }

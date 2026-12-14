@@ -19,6 +19,9 @@ export type ToolCategory =
 export type Source = 'rule' | 'model' | 'user';
 export type TopicStatus = 'active' | 'done' | 'stalled' | 'archived';
 export type OutcomeState = 'active' | 'done' | 'stalled';
+export type WorkScope = 'work' | 'personal';
+export type ScopeFilter = 'all' | WorkScope;
+export type DefaultWorkScope = 'none' | WorkScope;
 
 // ---------------------------------------------------------------------------
 // Facts: written only by collection.
@@ -109,6 +112,7 @@ export interface Topic {
   parentId: string | null;
   name: string;
   status: TopicStatus;
+  scope: WorkScope | null;
   source: Source;
   createdAt: Ms;
 }
@@ -186,6 +190,7 @@ export type InsightKind = (typeof ALL_INSIGHT_KINDS)[number];
 export interface Insight {
   id: string;
   kind: InsightKind;
+  scope: ScopeFilter;
   periodStart: Ms;
   periodEnd: Ms;
   body: string;

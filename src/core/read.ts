@@ -51,7 +51,7 @@ export function topicWithSubtopics(db: DatabaseSync, topicId: string): string[] 
 
 /** Conditions on `sessions s` for the parts of a filter that describe a session. */
 function sessionConditions(db: DatabaseSync, filter: SessionFilter) {
-  const where: string[] = [];
+  const where: string[] = ['s.ignored = 0'];
   const params: (string | number)[] = [];
   if (filter.agent !== undefined) {
     where.push('s.agent = ?');
@@ -72,9 +72,13 @@ function sessionConditions(db: DatabaseSync, filter: SessionFilter) {
     );
     params.push(JSON.stringify(topicWithSubtopics(db, filter.topicId)));
   }
-  if (filter.sessionIds !== undefined && filter.sessionIds.length > 0) {
-    where.push(`s.id IN (SELECT value FROM json_each(?))`);
-    params.push(JSON.stringify(filter.sessionIds));
+  if (filter.sessionIds !== undefined) {
+    if (filter.sessionIds.length === 0) {
+      where.push('1 = 0');
+    } else {
+      where.push(`s.id IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(filter.sessionIds));
+    }
   }
   return { where, params };
 }

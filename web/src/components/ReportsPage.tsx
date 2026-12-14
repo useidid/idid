@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Copy } from 'lucide-react';
 import { api, formatLocalDate } from '../api.ts';
-import type { InsightItem, ReportPeriodPreset } from '../api.ts';
+import type { InsightItem, ReportPeriodPreset, ScopeFilter } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { MarkdownView, markdownToPlainText } from './MarkdownView.tsx';
 
 interface ReportsPageProps {
   refreshKey: number;
+  workScope?: ScopeFilter;
   demoMode?: boolean;
   defaultPreset?: ReportPeriodPreset;
   onOpenSession: (sessionId: string, turnId?: string | null) => void;
@@ -36,6 +37,7 @@ function classifyReportDisplayKind(
 
 export function ReportsPage({
   refreshKey,
+  workScope = 'all',
   demoMode = false,
   defaultPreset = 'this_week',
   onOpenSession,
@@ -56,7 +58,7 @@ export function ReportsPage({
     const ctrl = new AbortController();
     setLoading(true);
     api
-      .insights(undefined, ctrl.signal)
+      .insights(undefined, ctrl.signal, workScope)
       .then((res) => {
         if (seq !== reqSeqRef.current) return;
         const filtered = res.insights.filter(
@@ -77,7 +79,7 @@ export function ReportsPage({
     return () => {
       ctrl.abort();
     };
-  }, [refreshKey, onToast, bi]);
+  }, [refreshKey, workScope, onToast, bi]);
 
   const activeReport = reports.find((r) => r.id === selectedId) ?? reports[0] ?? null;
 
@@ -191,6 +193,16 @@ export function ReportsPage({
                 title={`${kind.full} · ${formatRangeFull(r)}`}
               >
                 <span className="report-kind-tag">{kind.short}</span>
+                {workScope === 'all' && r.scope === 'work' && (
+                  <span style={{ fontSize: 10.5, color: 'var(--accent)', fontWeight: 500 }}>
+                    {bi('工作', 'Work')}
+                  </span>
+                )}
+                {workScope === 'all' && r.scope === 'personal' && (
+                  <span style={{ fontSize: 10.5, color: 'var(--c-purple, var(--ink-2))', fontWeight: 500 }}>
+                    {bi('个人', 'Personal')}
+                  </span>
+                )}
                 <span>{formatRangeShort(r)}</span>
                 {r.source === 'user' && (
                   <span style={{ fontSize: 11, color: 'var(--ink-3)' }}>{bi('已改', 'Edited')}</span>
@@ -239,8 +251,16 @@ export function ReportsPage({
             }}
           >
             <div>
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>
-                {classifyReportDisplayKind(activeReport, bi).full} · {formatRangeShort(activeReport)}
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span>
+                  {classifyReportDisplayKind(activeReport, bi).full} · {formatRangeShort(activeReport)}
+                </span>
+                {workScope === 'all' && activeReport.scope === 'work' && (
+                  <span className="insight-method-pill">{bi('仅工作', 'Work')}</span>
+                )}
+                {workScope === 'all' && activeReport.scope === 'personal' && (
+                  <span className="insight-method-pill">{bi('仅个人', 'Personal')}</span>
+                )}
               </h2>
               <div className="num" style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>
                 {formatRangeFull(activeReport)}

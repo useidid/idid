@@ -15,6 +15,9 @@ Use the connected `idid` MCP tools to clean up topic fragmentation across the wh
 3. **Merge duplicates & synonyms**: Identify auto-generated (`source !== "user"`) topics covering the exact same workstream and call `merge_topics(sourceId, targetId)` to unify sessions and progress cleanly.
 4. **Tidy hierarchy (max 2 levels)**:
    - Group loose concrete topics under 3–6 stable top-level domains using `upsert_topic(id, parentId)`.
+   - When Work/Personal separation is enabled (or topic `scope`/`effectiveScope` is present):
+     - Audit existing unscoped topics (`source !== "user"`) and backfill `scope: "work"` or `"personal"` via `upsert_topic` based on topic name, repositories, and linked sessions — do not leave leaf/child topics unscoped. For a mixed parent bucket (e.g. `Dev Tooling`), the parent may stay neutral (`scope: null`), but every child topic under it must be explicitly tagged `work` or `personal` (or moved under a clearly scoped parent). Strictly preserve `source === "user"` topics.
+     - Keep casual/personal topics out of work domains; split mixed work/personal subtopics into matching top-level domains and never merge or move a `personal` topic under a `work` domain (or vice versa).
    - Split an overly broad catch-all bucket only when a distinct cluster of 3+ sessions clearly forms its own project.
 5. **Clean empty noise topics**: Remove auto-generated topics (`source !== "user"`) with 0 sessions using `delete_topic`. Never delete topics that have sessions unless reassigning them cleanly via `reassignToTopicId`.
 6. **Review statuses conservatively**: Mark clearly finished concrete deliverables `done`; keep ongoing domains `active`; never touch `source === "user"` statuses.

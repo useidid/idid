@@ -18,7 +18,7 @@ Use the connected `idid` MCP tools to write a concise, grounded work report and 
    - **Executive summary**: 2–3 sentences on core achievements and where focus went (citing exact `stats` shares).
    - **Key progress by topic (or project fallback)**: Top 3–6 topics ordered by investment — what shipped, what is blocked, and what comes next (no chronological raw log dump). **Zero-classification fallback**: if `byTopic` is empty or most sessions are still unclassified, naturally organize this section by repository/project (`byProject` / `overview`) instead — never complain about, apologize for, or repeatedly mention "unclassified" / "未归类" in the report body.
    - **Time & rhythm notes**: Objective highlights comparing human focus vs. agent time, Q&A & planning share, or peak hours.
-6. **Save via `write_insight`**: Pass the exact `periodStart`, `periodEnd`, `kind`, `body`, and `spans` referencing real cited sessions so the UI renders clickable evidence pills.
+6. **Save via `write_insight`**: Pass the exact `periodStart`, `periodEnd`, `kind`, `scope` (if specified in the prompt, default `"all"`), `body`, and `spans` referencing real cited sessions so the UI renders clickable evidence pills. When a `scope` (`"work"` or `"personal"`) is requested, also pass that exact `scope` to `stats`, `overview`, and `list_insights`.
 
 ## Language & Tone Rule
 

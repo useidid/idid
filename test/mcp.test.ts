@@ -45,7 +45,7 @@ function fill(db: DatabaseSync) {
 function server() {
   const db = openDatabase(':memory:');
   const a = fill(db);
-  const mcp = createMcpServer(db, { timezone: 'UTC' });
+  const mcp = createMcpServer(db, { timezone: 'UTC', scopeConfig: { defaultScope: 'none', rules: [] } });
   /** Calls a tool and returns what it answered, parsed. */
   const tool = (name: string, args: Rec = {}) => {
     const { result } = mcp.handle(request('tools/call', { name, arguments: args })) as Rec;

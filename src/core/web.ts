@@ -2,11 +2,20 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { AGENTS, isEphemeralNpxPath, isNodeModulesPath, readSshAliases, resolveCliEntry, resolveDefaultAgentRoot } from '../config.ts';
-import type { Config } from '../config.ts';
+import {
+  AGENTS,
+  isEphemeralNpxPath,
+  isNodeModulesPath,
+  readSshAliases,
+  resolveCliEntry,
+  resolveDefaultAgentRoot,
+  resolvedScopeConfig,
+} from '../config.ts';
+import type { Config, ScopeConfig } from '../config.ts';
 import { InputError } from '../errors.ts';
 import { canonicalRepo } from '../repo.ts';
 import { all, get } from '../schema.ts';
+import { createScopeResolver } from '../scope.ts';
 import { eachLocalHour, formatLocal, parseTime } from '../time.ts';
 import type {
   Agent,
@@ -14,21 +23,39 @@ import type {
   InsightBasis,
   Ms,
   OutcomeState,
+  ScopeFilter,
   Source,
   Topic,
   TopicProgressRecord,
   TopicStatus,
   TurnStatus,
+  WorkScope,
 } from '../types.ts';
 import { DEFAULT_MAX_IDLE_GAP_MINUTES, agentTimeBySession } from './agent-time.ts';
 import { topicWithSubtopics } from './read.ts';
 import { stats } from './stats.ts';
 import type { Stats } from './stats.ts';
-import { getTopicProgress, listLatestTopicProgress } from './write.ts';
+import { getTopicProgress, listIgnoredSessions, listLatestTopicProgress } from './write.ts';
+import type { IgnoredSessionItem } from './write.ts';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function pushSessionIdFilter(
+  conds: string[],
+  params: (string | number)[],
+  col: string,
+  allowed: string[] | undefined,
+): void {
+  if (allowed === undefined) return;
+  if (allowed.length === 0) {
+    conds.push('1 = 0');
+  } else {
+    conds.push(`${col} IN (SELECT value FROM json_each(?))`);
+    params.push(JSON.stringify(allowed));
+  }
+}
 
 /** Clips long prose at a natural paragraph, newline, or sentence boundary rather than mid-word. */
 export function clipAtBoundary(raw: string | null | undefined, maxChars: number): string {
@@ -119,7 +146,11 @@ function sessionFocusBySession(
 ): Map<string, number> {
   const actions = all<{ ts: Ms; sessionId: string }>(
     db,
-    `SELECT ts, session_id AS sessionId FROM human_actions WHERE ts >= ? AND ts < ? ORDER BY ts`,
+    `SELECT h.ts, h.session_id AS sessionId
+       FROM human_actions h
+       JOIN sessions s ON s.id = h.session_id
+      WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
+      ORDER BY h.ts`,
     from,
     to,
   );
@@ -224,6 +255,8 @@ export function dashboardOverview(
     groupBy?: 'topic' | 'repo';
     agent?: string;
     host?: string;
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
     staleDays?: number;
     compact?: boolean;
     now?: Ms;
@@ -232,6 +265,10 @@ export function dashboardOverview(
   const groupBy = opts.groupBy ?? 'topic';
   const nowMs = opts.now ?? Date.now();
   const compact = opts.compact ?? false;
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const allowedSet = resolver ? resolver.matchingSessionIdSet(scopeFilter) : null;
   const s = stats(db, {
     from: opts.from,
     to: opts.to,
@@ -239,10 +276,11 @@ export function dashboardOverview(
     presenceGapMinutes: opts.presenceGapMinutes,
     agent: opts.agent,
     host: opts.host,
+    sessionIds: allowedIds,
   });
 
   // Pure-thinking ratio: main sessions active in [from, to) that had 0 file_edit tool calls.
-  const mainConds = [`s.kind = 'main'`, 't.started_at >= ?', 't.started_at < ?'];
+  const mainConds = [`s.kind = 'main'`, 's.ignored = 0', 't.started_at >= ?', 't.started_at < ?'];
   const mainParams: (string | number)[] = [opts.from, opts.to];
   if (opts.agent !== undefined) {
     mainConds.push('s.agent = ?');
@@ -252,6 +290,7 @@ export function dashboardOverview(
     mainConds.push('s.host = ?');
     mainParams.push(opts.host);
   }
+  pushSessionIdFilter(mainConds, mainParams, 's.id', allowedIds);
   const activeMains = all<{ sessionId: string; hasEdit: number }>(
     db,
     `SELECT s.id AS sessionId,
@@ -381,7 +420,7 @@ export function dashboardOverview(
                   MAX(t.idx) AS last_idx
              FROM descendants d
              JOIN topic_links l ON l.topic_id = d.topic_id
-             JOIN sessions s ON s.id = l.session_id AND s.kind = 'main'
+             JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
              JOIN turns t ON t.session_id = s.id
             GROUP BY d.root_id, l.session_id
          ),
@@ -417,6 +456,7 @@ export function dashboardOverview(
 
   const matchedStalled: ((typeof rawStalledCandidates)[number] & { reason: StalledReason; priority: number })[] = [];
   for (const row of rawStalledCandidates) {
+    if (allowedSet && !allowedSet.has(row.latestSessionId)) continue;
     const ageMs = nowMs - row.lastActiveAt;
     if (ageMs > HARD_MAX_AGE_MS) continue;
     if (row.dismissedLastActiveAt !== null && row.dismissedLastActiveAt >= row.lastActiveAt) continue;
@@ -473,7 +513,7 @@ export function dashboardOverview(
     const latestSummary = rawNote ? ((JSON.parse(rawNote.value) as { text?: string }).text ?? null) : null;
     const prog = stalledProgressMap.get(row.id) ?? null;
     const idleDays = Math.max(0, Math.floor((nowMs - row.lastActiveAt) / 86_400_000));
-    const detail = topicDetail(db, row.id);
+    const detail = topicDetail(db, row.id, { scope: scopeFilter, scopeConfig: opts.scopeConfig });
     const handoffText = buildStalledHandoff(detail, {
       idleDays,
       latestSessionId: row.latestSessionId,
@@ -506,9 +546,9 @@ export function dashboardOverview(
     )?.n ?? 0;
 
   const fallbackHostCount =
-    activeHostCount > 0
+    activeHostCount > 0 || allowedSet !== null
       ? activeHostCount
-      : (get<{ n: number }>(db, `SELECT COUNT(DISTINCT host) AS n FROM sessions WHERE kind = 'main'`)?.n ?? 0);
+      : (get<{ n: number }>(db, `SELECT COUNT(DISTINCT host) AS n FROM sessions WHERE kind = 'main' AND ignored = 0`)?.n ?? 0);
 
   const sessionFocusMap = sessionFocusBySession(db, opts.from, opts.to, opts.presenceGapMinutes ?? 10);
   const agentStatsMap = new Map<string, { sessions: number; turns: number; focusTimeMs: number }>();
@@ -598,19 +638,24 @@ export interface TodayPulseResponse {
 
 export function todayPulse(
   db: DatabaseSync,
-  opts: { now?: Ms; timezone: string; presenceGapMinutes?: number },
+  opts: { now?: Ms; timezone: string; presenceGapMinutes?: number; scope?: ScopeFilter; scopeConfig?: ScopeConfig },
 ): TodayPulseResponse {
   const now = opts.now ?? Date.now();
   const todayDate = formatLocal(now, opts.timezone).slice(0, 10);
   const from = parseTime(todayDate, opts.timezone);
   const to = from + 86_400_000;
   const gap = opts.presenceGapMinutes ?? 10;
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const allowedSet = resolver ? resolver.matchingSessionIdSet(scopeFilter) : null;
 
   const todayStats = stats(db, {
     from,
     to,
     timezone: opts.timezone,
     presenceGapMinutes: gap,
+    sessionIds: allowedIds,
   });
 
   const focusByHour = new Map<number, number>();
@@ -632,7 +677,7 @@ export function todayPulse(
             (SELECT SUBSTR(input_text, 1, 70) FROM turns t0
               WHERE t0.session_id = s.id AND t0.initiator = 'human' ORDER BY t0.idx ASC LIMIT 1) AS firstInput
        FROM turns t
-       JOIN sessions s ON s.id = t.session_id AND s.kind = 'main'
+       JOIN sessions s ON s.id = t.session_id AND s.kind = 'main' AND s.ignored = 0
       WHERE t.started_at >= ? AND t.started_at < ?
       ORDER BY t.started_at ASC`,
     from,
@@ -650,6 +695,7 @@ export function todayPulse(
   const todayHostSet = new Set<string>();
   const todaySessionAgent = new Map<string, Agent>();
   for (const r of turnRows) {
+    if (allowedSet && !allowedSet.has(r.sessionId)) continue;
     if (r.host) todayHostSet.add(r.host);
     if (!todaySessionAgent.has(r.sessionId)) todaySessionAgent.set(r.sessionId, r.agent);
     const hr = Number(formatLocal(r.startedAt, opts.timezone).slice(11, 13));
@@ -814,11 +860,16 @@ export function calendarView(
     groupBy?: 'topic' | 'repo';
     agent?: string;
     host?: string;
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
     presenceGapMinutes?: number;
   },
 ): CalendarResponse {
   const groupBy = opts.groupBy ?? 'topic';
-  const sessionWhere = [`s.kind = 'main'`];
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const sessionWhere = [`s.kind = 'main'`, 's.ignored = 0'];
   const sessionParams: (string | number)[] = [];
   if (opts.agent !== undefined) {
     sessionWhere.push('s.agent = ?');
@@ -828,6 +879,7 @@ export function calendarView(
     sessionWhere.push('s.host = ?');
     sessionParams.push(opts.host);
   }
+  pushSessionIdFilter(sessionWhere, sessionParams, 's.id', allowedIds);
 
   // Use the covering index `turns_session_bounds` to find sessions overlapping [from, to)
   // without scanning bloated text columns across the whole turns table.
@@ -1116,7 +1168,7 @@ export function calendarView(
 
   const allTopics = all<Topic>(
     db,
-    `SELECT id, parent_id AS parentId, name, status, source, created_at AS createdAt
+    `SELECT id, parent_id AS parentId, name, status, scope, source, created_at AS createdAt
        FROM topics ORDER BY name, id`,
   );
   const statusById = new Map(allTopics.map((t) => [t.id, t.status]));
@@ -1168,7 +1220,7 @@ export function calendarView(
   const allRepoBuckets = new Map<string, { name: string; rawValues: Set<string>; anyStripped: boolean }>();
   for (const r of all<{ repoUrl: string | null; cwd: string | null }>(
     db,
-    `SELECT DISTINCT repo_url AS repoUrl, cwd FROM sessions WHERE kind = 'main'`,
+    `SELECT DISTINCT repo_url AS repoUrl, cwd FROM sessions WHERE kind = 'main' AND ignored = 0`,
   )) {
     const canon = canonicalRepo(r.repoUrl, r.cwd);
     if (!canon) continue;
@@ -1189,7 +1241,7 @@ export function calendarView(
     `SELECT s.agent
        FROM sessions s
        JOIN session_overview o ON o.session_id = s.id
-      WHERE s.kind = 'main'
+      WHERE s.kind = 'main' AND s.ignored = 0
       GROUP BY s.agent
       ORDER BY COUNT(*) DESC, s.agent`,
   ).map((r) => r.agent);
@@ -1245,6 +1297,8 @@ export function calendarView(
 // ---------------------------------------------------------------------------
 
 export interface TopicTreeNode extends Topic {
+  effectiveScope: WorkScope | null;
+  inheritedScopeFrom: string | null;
   depth: number;
   directSessions: number;
   totalSessions: number;
@@ -1255,17 +1309,31 @@ export interface TopicTreeNode extends Topic {
 
 export function topicTree(
   db: DatabaseSync,
-  opts: { status?: TopicStatus; from?: Ms; to?: Ms } = {},
-): { roots: TopicTreeNode[]; flat: (Topic & { directSessions: number; totalSessions: number; totalAgentTimeMs: number; lastActiveAt: Ms | null })[] } {
+  opts: { status?: TopicStatus; from?: Ms; to?: Ms; scope?: ScopeFilter; scopeConfig?: ScopeConfig } = {},
+): {
+  roots: TopicTreeNode[];
+  flat: (Topic & {
+    effectiveScope: WorkScope | null;
+    inheritedScopeFrom: string | null;
+    directSessions: number;
+    totalSessions: number;
+    totalAgentTimeMs: number;
+    lastActiveAt: Ms | null;
+  })[];
+} {
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = createScopeResolver(db, opts.scopeConfig);
+  const allowedIds = scopeFilter !== 'all' ? resolver.matchingSessionIds(scopeFilter) : undefined;
+
   const topics = all<Topic>(
     db,
-    `SELECT id, parent_id AS parentId, name, status, source, created_at AS createdAt
+    `SELECT id, parent_id AS parentId, name, status, scope, source, created_at AS createdAt
        FROM topics WHERE ? IS NULL OR status = ? ORDER BY name, id`,
     opts.status ?? null,
     opts.status ?? null,
   );
 
-  const linkWhere = [`s.kind = 'main'`];
+  const linkWhere = [`s.kind = 'main'`, 's.ignored = 0'];
   const linkParams: (string | number)[] = [];
   if (opts.from !== undefined) {
     linkWhere.push('o.last_active_at >= ?');
@@ -1275,6 +1343,7 @@ export function topicTree(
     linkWhere.push('o.started_at < ?');
     linkParams.push(opts.to);
   }
+  pushSessionIdFilter(linkWhere, linkParams, 's.id', allowedIds);
 
   const linkRows = all<{ topicId: string; sessionId: string; lastActiveAt: Ms }>(
     db,
@@ -1338,8 +1407,11 @@ export function topicTree(
       const at = lastActiveBySession.get(sid);
       if (at !== undefined && (lastActiveAt === null || at > lastActiveAt)) lastActiveAt = at;
     }
+    const ts = resolver.resolveTopic(id);
     return {
       ...t,
+      effectiveScope: ts.effectiveScope,
+      inheritedScopeFrom: ts.inheritedFrom,
       depth,
       directSessions: direct.size,
       totalSessions: total.size,
@@ -1349,8 +1421,24 @@ export function topicTree(
     };
   };
 
-  const roots = rootIds.map((id) => buildNode(id, 1));
+  const filterScopedNodes = (nodes: TopicTreeNode[]): TopicTreeNode[] => {
+    if (scopeFilter === 'all') return nodes;
+    const out: TopicTreeNode[] = [];
+    for (const node of nodes) {
+      if (node.effectiveScope !== null && node.effectiveScope !== scopeFilter) continue;
+      const children = filterScopedNodes(node.children);
+      const matchesOwnScope = node.effectiveScope === scopeFilter;
+      if (matchesOwnScope || node.totalSessions > 0 || children.length > 0) {
+        out.push({ ...node, children });
+      }
+    }
+    return out;
+  };
+
+  const roots = filterScopedNodes(rootIds.map((id) => buildNode(id, 1)));
   const flat: (Topic & {
+    effectiveScope: WorkScope | null;
+    inheritedScopeFrom: string | null;
     directSessions: number;
     totalSessions: number;
     totalAgentTimeMs: number;
@@ -1369,6 +1457,8 @@ export function topicTree(
 
 export interface TopicDetailResponse {
   topic: Topic;
+  effectiveScope: WorkScope | null;
+  inheritedScopeFrom: string | null;
   breadcrumbs: { id: string; name: string }[];
   progress: TopicProgressRecord | null;
   children: {
@@ -1411,14 +1501,22 @@ export interface TopicDetailResponse {
   lastActiveAt: Ms | null;
 }
 
-export function topicDetail(db: DatabaseSync, topicId: string): TopicDetailResponse {
+export function topicDetail(
+  db: DatabaseSync,
+  topicId: string,
+  opts: { scope?: ScopeFilter; scopeConfig?: ScopeConfig } = {},
+): TopicDetailResponse {
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = createScopeResolver(db, opts.scopeConfig);
+  const allowedSet = scopeFilter !== 'all' ? resolver.matchingSessionIdSet(scopeFilter) : null;
   const topic = get<Topic>(
     db,
-    `SELECT id, parent_id AS parentId, name, status, source, created_at AS createdAt
+    `SELECT id, parent_id AS parentId, name, status, scope, source, created_at AS createdAt
        FROM topics WHERE id = ?`,
     topicId,
   );
   if (!topic) throw new InputError(`topic not found: ${topicId}`);
+  const resolvedTopic = resolver.resolveTopic(topic.id);
 
   // Breadcrumbs up to root
   const breadcrumbs: { id: string; name: string }[] = [];
@@ -1432,17 +1530,17 @@ export function topicDetail(db: DatabaseSync, topicId: string): TopicDetailRespo
         ? undefined
         : get<Topic>(
             db,
-            `SELECT id, parent_id AS parentId, name, status, source, created_at AS createdAt
+            `SELECT id, parent_id AS parentId, name, status, scope, source, created_at AS createdAt
                FROM topics WHERE id = ?`,
             cursor.parentId,
           );
   }
 
-  const tree = topicTree(db);
+  const tree = topicTree(db, { scope: scopeFilter, scopeConfig: opts.scopeConfig });
   const flatMap = new Map(tree.flat.map((t) => [t.id, t]));
   const directChildren = all<Topic>(
     db,
-    `SELECT id, parent_id AS parentId, name, status, source, created_at AS createdAt
+    `SELECT id, parent_id AS parentId, name, status, scope, source, created_at AS createdAt
        FROM topics WHERE parent_id = ? ORDER BY name, id`,
     topicId,
   ).map((c) => {
@@ -1491,7 +1589,7 @@ export function topicDetail(db: DatabaseSync, topicId: string): TopicDetailRespo
             l.start_turn_id AS startTurnId, l.end_turn_id AS endTurnId
        FROM topic_links l
        JOIN topics tp ON tp.id = l.topic_id
-       JOIN sessions s ON s.id = l.session_id AND s.kind = 'main'
+       JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
        JOIN session_overview o ON o.session_id = s.id
       WHERE l.topic_id IN (SELECT value FROM json_each(?))
       ORDER BY o.last_active_at DESC, s.id`,
@@ -1502,6 +1600,7 @@ export function topicDetail(db: DatabaseSync, topicId: string): TopicDetailRespo
   const dedupedRows: typeof sessionRows = [];
   const seenSessions = new Set<string>();
   for (const r of sessionRows) {
+    if (allowedSet && !allowedSet.has(r.id)) continue;
     if (seenSessions.has(r.id)) continue;
     seenSessions.add(r.id);
     dedupedRows.push(r);
@@ -1571,6 +1670,8 @@ export function topicDetail(db: DatabaseSync, topicId: string): TopicDetailRespo
 
   return {
     topic,
+    effectiveScope: resolvedTopic.effectiveScope,
+    inheritedScopeFrom: resolvedTopic.inheritedFrom,
     breadcrumbs,
     progress: getTopicProgress(db, topicId),
     children: directChildren,
@@ -1608,12 +1709,15 @@ export interface SearchHit {
 
 export function searchMemory(
   db: DatabaseSync,
-  opts: { q: string; limit?: number; agent?: string; host?: string },
+  opts: { q: string; limit?: number; agent?: string; host?: string; scope?: ScopeFilter; scopeConfig?: ScopeConfig },
 ): { query: string; hits: SearchHit[] } {
   const q = opts.q.trim();
   const limit = Math.min(Math.max(opts.limit ?? 30, 1), 100);
   if (!q) return { query: '', hits: [] };
 
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
   const pattern = `%${escapeLike(q)}%`;
   const hits: SearchHit[] = [];
 
@@ -1626,6 +1730,10 @@ export function searchMemory(
       pattern,
       Math.min(10, limit),
     )) {
+      if (resolver) {
+        const ts = resolver.resolveTopic(row.id);
+        if (ts.effectiveScope !== null && ts.effectiveScope !== scopeFilter) continue;
+      }
       hits.push({
         kind: 'topic',
         topicId: row.id,
@@ -1645,6 +1753,7 @@ export function searchMemory(
   // 2. Matching session titles / repos / cwds / branches
   const sWhere = [
     `s.kind = 'main'`,
+    's.ignored = 0',
     `(s.title LIKE ? ESCAPE '\\' OR s.repo_url LIKE ? ESCAPE '\\' OR s.cwd LIKE ? ESCAPE '\\' OR s.git_branch LIKE ? ESCAPE '\\')`,
   ];
   const sParams: (string | number)[] = [pattern, pattern, pattern, pattern];
@@ -1656,6 +1765,7 @@ export function searchMemory(
     sWhere.push('s.host = ?');
     sParams.push(opts.host);
   }
+  pushSessionIdFilter(sWhere, sParams, 's.id', allowedIds);
   const seenSessions = new Set<string>();
   const remainingForSessions = Math.max(0, limit - hits.length);
   if (remainingForSessions > 0) {
@@ -1704,6 +1814,7 @@ export function searchMemory(
   if (remainingForTurns > 0) {
     const tWhere = [
       `s.kind = 'main'`,
+      's.ignored = 0',
       `(t.input_text LIKE ? ESCAPE '\\' OR t.conclusion_text LIKE ? ESCAPE '\\')`,
     ];
     const tParams: (string | number)[] = [pattern, pattern];
@@ -1715,6 +1826,7 @@ export function searchMemory(
       tWhere.push('s.host = ?');
       tParams.push(opts.host);
     }
+    pushSessionIdFilter(tWhere, tParams, 's.id', allowedIds);
     for (const row of all<{
       turnId: string;
       sessionId: string;
@@ -1764,7 +1876,7 @@ export function searchMemory(
 export function getInsightById(db: DatabaseSync, id: string): Insight | null {
   const row = get<Omit<Insight, 'basis'> & { basis: string }>(
     db,
-    `SELECT id, kind, period_start AS periodStart, period_end AS periodEnd, body, basis, source,
+    `SELECT id, kind, COALESCE(scope, 'all') AS scope, period_start AS periodStart, period_end AS periodEnd, body, basis, source,
             run_id AS runId, created_at AS createdAt
        FROM insights WHERE id = ?`,
     id,
@@ -1793,6 +1905,9 @@ export interface SourcesStatusResponse {
   }[];
   sshAliases: string[];
   projects: { project: string; cwd: string | null; repoUrl: string | null; sessions: number; textStored: boolean }[];
+  scope: ScopeConfig;
+  hasScopeConfig: boolean;
+  ignoredSessions: IgnoredSessionItem[];
   mcpInstallCommand: string;
   mcpConfigExample: {
     mcpServers: {
@@ -1833,8 +1948,9 @@ export function sourcesStatus(
             SUM(s.kind = 'subagent') AS subagentSessions,
             SUM(s.kind = 'system') AS systemSessions,
             (SELECT COUNT(*) FROM turns t JOIN sessions s2 ON s2.id = t.session_id
-              WHERE s2.host = s.host AND s2.agent = s.agent) AS turns
+              WHERE s2.host = s.host AND s2.agent = s.agent AND s2.ignored = 0) AS turns
        FROM sessions s
+      WHERE s.ignored = 0
       GROUP BY s.host, s.agent
       ORDER BY s.host, s.agent`,
   );
@@ -1860,7 +1976,7 @@ export function sourcesStatus(
             MAX(CASE WHEN t.input_text IS NOT NULL OR t.conclusion_text IS NOT NULL THEN 1 ELSE 0 END) AS hasText
        FROM sessions s
        LEFT JOIN turns t ON t.session_id = s.id
-      WHERE s.kind = 'main' AND COALESCE(s.repo_url, s.cwd) IS NOT NULL
+      WHERE s.kind = 'main' AND s.ignored = 0 AND COALESCE(s.repo_url, s.cwd) IS NOT NULL
       GROUP BY COALESCE(s.repo_url, s.cwd)
       ORDER BY sessions DESC, project
       LIMIT 100`,
@@ -1879,6 +1995,9 @@ export function sourcesStatus(
       ? `npx -y add-mcp "${mcpBaseCmd}" -n idid -g`
       : `npx -y add-mcp "${mcpBaseCmd}" --args --db --args ${JSON.stringify(opts.dbPath)} -n idid -g`;
 
+  const scopeCfg = resolvedScopeConfig(opts.config);
+  const scopeResolver = createScopeResolver(db, scopeCfg);
+
   return {
     configPath: opts.configPath,
     config: opts.config,
@@ -1886,6 +2005,9 @@ export function sourcesStatus(
     dbSources,
     sshAliases: readSshAliases(opts.sshConfigPath),
     projects,
+    scope: scopeCfg,
+    hasScopeConfig: scopeResolver.hasScopeConfig,
+    ignoredSessions: listIgnoredSessions(db),
     mcpInstallCommand,
     mcpConfigExample: {
       mcpServers: {
@@ -1946,7 +2068,7 @@ const STALE_MAIN_POOL_CTE = `
       FROM bounds b
       JOIN sessions s ON s.id = b.session_id
       JOIN turns last_t ON last_t.session_id = s.id AND last_t.idx = b.last_idx
-     WHERE s.kind = 'main'
+     WHERE s.kind = 'main' AND s.ignored = 0
   ),
   stale_pool AS (
     SELECT * FROM main_pool WHERE isLinked = 0
@@ -2314,12 +2436,18 @@ export function heatmapStats(
     presenceGapMinutes?: number;
     agent?: string;
     host?: string;
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
     now?: Ms;
   },
 ): HeatmapResponse {
   const weeks = Math.max(1, Math.min(52, Math.round(opts.weeks ?? 12)));
   const gapMinutes = opts.presenceGapMinutes ?? 10;
   const now = opts.now ?? Date.now();
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const allowedSet = resolver ? resolver.matchingSessionIdSet(scopeFilter) : null;
   const todayYmd = formatLocal(now, opts.timezone).slice(0, 10);
   const monOfThisWeek = addDaysYmd(todayYmd, -mondayOffsetForYmd(todayYmd));
   const startYmd = addDaysYmd(monOfThisWeek, -(weeks - 1) * 7);
@@ -2339,7 +2467,7 @@ export function heatmapStats(
     return entry;
   };
 
-  const turnConds = [`s.kind = 'main'`, 't.started_at >= ?', 't.started_at < ?'];
+  const turnConds = [`s.kind = 'main'`, 's.ignored = 0', 't.started_at >= ?', 't.started_at < ?'];
   const turnParams: (string | number)[] = [fromMs, toMs];
   if (opts.agent !== undefined) {
     turnConds.push('s.agent = ?');
@@ -2349,6 +2477,7 @@ export function heatmapStats(
     turnConds.push('s.host = ?');
     turnParams.push(opts.host);
   }
+  pushSessionIdFilter(turnConds, turnParams, 's.id', allowedIds);
   for (const row of all<{ sessionId: string; startedAt: Ms; initiator: string }>(
     db,
     `SELECT t.session_id AS sessionId, t.started_at AS startedAt, t.initiator
@@ -2363,11 +2492,11 @@ export function heatmapStats(
     if (row.initiator === 'human') cell.humanInputs += 1;
   }
 
-  const actions = all<{ ts: Ms; agent: string; host: string }>(
+  const actions = all<{ ts: Ms; sessionId: string; agent: string; host: string }>(
     db,
-    `SELECT h.ts, s.agent, s.host
+    `SELECT h.ts, h.session_id AS sessionId, s.agent, s.host
        FROM human_actions h JOIN sessions s ON s.id = h.session_id
-      WHERE h.ts >= ? AND h.ts < ?
+      WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
       ORDER BY h.ts`,
     fromMs,
     toMs,
@@ -2378,6 +2507,7 @@ export function heatmapStats(
     const curr = actions[i]!;
     if (opts.agent !== undefined && curr.agent !== opts.agent) continue;
     if (opts.host !== undefined && curr.host !== opts.host) continue;
+    if (allowedSet && !allowedSet.has(curr.sessionId)) continue;
     const delta = curr.ts - prev.ts;
     if (delta <= 0 || delta > maxGap) continue;
     eachLocalHour(prev.ts, curr.ts, opts.timezone, (date, _hr, ms) => {

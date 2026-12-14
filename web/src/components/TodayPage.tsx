@@ -14,6 +14,7 @@ import {
 import type {
   CalendarSessionItem,
   OverviewResponse,
+  ScopeFilter,
   SyncProgressState,
   TodayPulseResponse,
   Topic,
@@ -40,6 +41,7 @@ function loadTodayView(): TodayViewMode {
 
 interface TodayPageProps {
   gap: number;
+  workScope?: ScopeFilter;
   refreshKey: number;
   flatTopics: Topic[];
   demoMode?: boolean;
@@ -69,6 +71,7 @@ interface TodayPageProps {
 
 export function TodayPage({
   gap,
+  workScope = 'all',
   refreshKey,
   flatTopics,
   demoMode = false,
@@ -133,10 +136,10 @@ export function TodayPage({
     const weekEnd = weekStart + 7 * 86_400_000;
 
     Promise.all([
-      api.overview({ from: weekStart, to: weekEnd, gap, groupBy: 'topic' }),
-      api.todayPulse(gap),
+      api.overview({ from: weekStart, to: weekEnd, gap, groupBy: 'topic', scope: workScope }),
+      api.todayPulse(gap, undefined, workScope),
       api.unclassified({ days: 7, limit: 80 }),
-      api.calendar({ view: 'day', from: todayStart, to: todayEnd, gap, groupBy: 'topic' }),
+      api.calendar({ view: 'day', from: todayStart, to: todayEnd, gap, groupBy: 'topic', scope: workScope }),
     ])
       .then(([ov, pl, unc, cal]) => {
         if (!alive) return;
@@ -159,7 +162,7 @@ export function TodayPage({
     return () => {
       alive = false;
     };
-  }, [gap, refreshKey, onToast, bi]);
+  }, [gap, workScope, refreshKey, onToast, bi]);
 
   const todayLabel = fmtTodayHeading(Date.now());
 

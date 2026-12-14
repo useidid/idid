@@ -325,6 +325,9 @@ async function exportLocaleDataset(lang, tmpDir) {
       dbSources,
       sshAliases: [],
       projects,
+      ignoredSessions: [],
+      scope: { defaultScope: 'none', rules: [] },
+      hasScopeConfig: false,
       mcpInstallCommand: 'npx -y add-mcp "idid mcp" -n idid -g',
       mcpConfigExample: {
         mcpServers: {
@@ -384,6 +387,8 @@ async function exportLocaleDataset(lang, tmpDir) {
         totalSessions: sessions.length,
         classifiedSessions: classifiedCount,
         syncState,
+        scope: { defaultScope: 'none', rules: [] },
+        hasScopeConfig: false,
       },
       runnerModels,
       runs,

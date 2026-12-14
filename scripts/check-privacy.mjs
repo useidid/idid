@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-pages', '.git', '.tmp', 'coverage', 'mirrors']);
+const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-pages', '.git', '.tmp', 'coverage', 'mirrors', 'target', 'resources', 'binaries']);
 const TEXT_EXTS = new Set([
   '.ts',
   '.tsx',
@@ -28,6 +28,8 @@ const TEXT_EXTS = new Set([
   '.sh',
   '.sql',
   '.txt',
+  '.rs',
+  '.toml',
 ]);
 
 // Assemble internal-leak patterns dynamically so this script remains safe for open-source distribution.
@@ -63,7 +65,7 @@ const FORBIDDEN_PATTERNS = [
   },
   {
     name: 'non-placeholder-email',
-    regex: /\b[a-z0-9._%+-]+@(?!example\.(?:com|org|net)|users\.noreply\.github\.com|localhost\b)[a-z0-9.-]+\.(?!example\b|internal\b|local\b|test\b)[a-z]{2,}\b/i,
+    regex: /\b[a-z0-9._%+-]+@(?!example\.(?:com|org|net)|users\.noreply\.github\.com|localhost\b)[a-z0-9.-]+\.(?!example\b|internal\b|local\b|test\b|png\b|jpg\b|jpeg\b|webp\b|svg\b)[a-z]{2,}\b/i,
     allowLine: (line, relPath) =>
       relPath === 'test/redact.test.ts' ||
       relPath === 'src/redact.ts' ||
@@ -121,7 +123,7 @@ function walkImages(dir, out = []) {
   return out;
 }
 const ALLOWED_ASSET =
-  /^docs\/assets\/(?:(?:zh\/)?preview-[a-z0-9-]+\.(?:png|webp)|icon-(?:light|dark)\.(?:png|webp|svg)|(?:zh\/)?social-preview\.png)$/;
+  /^(?:docs\/assets\/(?:(?:zh\/)?preview-[a-z0-9-]+\.(?:png|webp)|icon-(?:light|dark)\.(?:png|webp|svg)|(?:zh\/)?social-preview\.png)|desktop\/src-tauri\/icons\/(?:icon|32x32|128x128|128x128@2x)\.png)$/;
 const images = walkImages(rootDir);
 for (const img of images) {
   const relPath = relative(rootDir, img).replace(/\\/g, '/');

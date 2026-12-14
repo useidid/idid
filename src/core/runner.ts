@@ -1,15 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveCliEntry } from '../config.ts';
-import type { CliRunnerId, CliRunnerKind, RunnerConfig } from '../config.ts';
+import type { CliRunnerId, CliRunnerKind, RunnerConfig, ScopeConfig } from '../config.ts';
 import { InputError } from '../errors.ts';
 import { INTERNAL_RUN_MARKER } from '../ingest.ts';
 import { all } from '../schema.ts';
+import type { ScopeFilter } from '../types.ts';
 import type { PromptPlugin } from './plugins.ts';
 import { preparePluginRun } from './plugins.ts';
 import { pendingAutoClassifyIds } from './web.ts';
@@ -99,7 +110,7 @@ export interface RunnerJob {
 
 export const MAX_CONCURRENT_JOBS = 4;
 
-export function jobConflictProfile(pluginId: string, topicId?: string): {
+export function jobConflictProfile(pluginId: string, topicId?: string, scope?: ScopeFilter): {
   lockDomain: string | null;
   targetKey: string;
 } {
@@ -109,7 +120,8 @@ export function jobConflictProfile(pluginId: string, topicId?: string): {
   if (pluginId === 'topic-progress') {
     return { lockDomain: null, targetKey: `topic-progress:${topicId ?? 'all'}` };
   }
-  return { lockDomain: null, targetKey: pluginId };
+  const suffix = scope && scope !== 'all' ? `:${scope}` : '';
+  return { lockDomain: null, targetKey: `${pluginId}${suffix}` };
 }
 
 function allowedAnalyzersForPlugin(pluginId: string): Set<string> | null {
@@ -154,6 +166,8 @@ interface SpawnSpec {
   args: string[];
   stdinText: string | null;
   cleanupFiles: string[];
+  cleanupDirs?: string[];
+  env?: NodeJS.ProcessEnv;
   cwd: string;
 }
 
@@ -182,6 +196,7 @@ interface RunnerSpec {
   allowCustomModel: boolean;
   inspectDefaults: (home: string) => DefaultsResult;
   listLocalModels: (home: string) => ModelOption[];
+  listAsyncModels?: () => { args: string[]; parse: (stdout: string) => ModelOption[] };
   buildSpawn: (ctx: {
     binaryPath: string;
     model: string | null;
@@ -200,10 +215,12 @@ interface RunnerSpec {
 
 const MAX_JOBS = 20;
 const MAX_LOGS = 80;
-const AGY_MODELS_TTL_MS = 10 * 60_000;
+const MODELS_TTL_MS = 10 * 60_000;
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const AGY_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const OPENCODE_EFFORTS = ['minimal', 'low', 'medium', 'high', 'max'];
+const PI_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export function hasEmbeddedAgyEffort(model: string | null | undefined): boolean {
   if (!model) return false;
@@ -243,7 +260,13 @@ export function findBinary(
           join(home, '.gemini', 'antigravity', 'bin'),
           join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs'),
         ]
-      : [join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), '/usr/local/bin', '/usr/bin'];
+      : [
+          join(home, '.local', 'bin'),
+          join(home, '.npm-global', 'bin'),
+          ...(platform === 'darwin' ? ['/opt/homebrew/bin'] : []),
+          '/usr/local/bin',
+          '/usr/bin',
+        ];
   const dirs = [...envPath.split(pathSep).filter(Boolean), ...extraDirs];
   const hasExt = extname(name).length > 0;
   // On Windows, prefer native executables and npm shims (.exe > .cmd > .bat) over extensionless POSIX shell scripts.
@@ -408,6 +431,181 @@ export function parseAgyModelsOutput(stdout: string): ModelOption[] {
   return out;
 }
 
+export function parseOpenCodeModelsOutput(stdout: string): ModelOption[] {
+  const out: ModelOption[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /\s/.test(line) || !line.includes('/')) continue;
+    if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._:@/-]+$/.test(line)) continue;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    out.push({
+      id: line,
+      label: line,
+      defaultEffort: null,
+      supportedEfforts: [...OPENCODE_EFFORTS],
+    });
+  }
+  return out;
+}
+
+export function parsePiModelsOutput(stdout: string): ModelOption[] {
+  const out: ModelOption[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('-') || /^no models\b/i.test(line)) continue;
+    const cols = line.split(/\s+/);
+    if (cols.length < 2) continue;
+    const provider = cols[0]!;
+    const model = cols[1]!;
+    if (provider.toLowerCase() === 'provider' && model.toLowerCase() === 'model') continue;
+    if (!/^[A-Za-z0-9._-]+$/.test(provider) || !/^[A-Za-z0-9._:@/-]+$/.test(model)) continue;
+    const id = `${provider}/${model}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    // `pi --list-models` emits: provider  model  context  max-out  thinking  images
+    const thinkingCol = cols[4]?.toLowerCase();
+    const supportsThinking = thinkingCol === undefined ? true : thinkingCol === 'yes';
+    out.push({
+      id,
+      label: id,
+      defaultEffort: null,
+      supportedEfforts: supportsThinking ? [...PI_EFFORTS] : [],
+    });
+  }
+  return out;
+}
+
+function stripJsonComments(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function readOpenCodeDefaultModel(home: string): string | null {
+  const baseDir = process.env.XDG_CONFIG_HOME?.trim()
+    ? join(resolve(process.env.XDG_CONFIG_HOME.trim()), 'opencode')
+    : join(home, '.config', 'opencode');
+  for (const name of ['opencode.json', 'opencode.jsonc']) {
+    const file = join(baseDir, name);
+    if (!existsSync(file)) continue;
+    try {
+      const parsed = JSON.parse(stripJsonComments(readFileSync(file, 'utf8'))) as { model?: unknown };
+      if (typeof parsed.model === 'string' && parsed.model.trim()) return parsed.model.trim();
+    } catch {
+      // ignore invalid config
+    }
+  }
+  return null;
+}
+
+function piAgentDir(home: string): string {
+  const override = process.env.PI_CODING_AGENT_DIR?.trim();
+  return override ? resolve(override) : join(home, '.pi', 'agent');
+}
+
+function readPiDefaults(home: string): { defaultModel: string | null; defaultEffort: string | null } {
+  const settingsPath = join(piAgentDir(home), 'settings.json');
+  if (!existsSync(settingsPath)) return { defaultModel: null, defaultEffort: null };
+  try {
+    const raw = JSON.parse(readFileSync(settingsPath, 'utf8')) as {
+      defaultProvider?: unknown;
+      defaultModel?: unknown;
+      defaultThinkingLevel?: unknown;
+    };
+    const provider = typeof raw.defaultProvider === 'string' ? raw.defaultProvider.trim() : '';
+    const model = typeof raw.defaultModel === 'string' ? raw.defaultModel.trim() : '';
+    const defaultModel = model ? (provider && !model.includes('/') ? `${provider}/${model}` : model) : null;
+    const defaultEffort =
+      typeof raw.defaultThinkingLevel === 'string' && raw.defaultThinkingLevel.trim()
+        ? raw.defaultThinkingLevel.trim()
+        : null;
+    return { defaultModel, defaultEffort };
+  } catch {
+    return { defaultModel: null, defaultEffort: null };
+  }
+}
+
+function readPiLocalModels(home: string): ModelOption[] {
+  const out: ModelOption[] = [];
+  const seen = new Set<string>();
+  const defs = readPiDefaults(home);
+  if (defs.defaultModel) {
+    seen.add(defs.defaultModel);
+    out.push({
+      id: defs.defaultModel,
+      label: `${defs.defaultModel}（当前默认）`,
+      defaultEffort: defs.defaultEffort,
+      supportedEfforts: [...PI_EFFORTS],
+    });
+  }
+  const modelsPath = join(piAgentDir(home), 'models.json');
+  if (!existsSync(modelsPath)) return out;
+  try {
+    const raw = JSON.parse(readFileSync(modelsPath, 'utf8')) as {
+      providers?: Record<string, { models?: { id?: unknown; name?: unknown; reasoning?: unknown }[] }>;
+    };
+    for (const [provider, cfg] of Object.entries(raw.providers ?? {})) {
+      for (const m of cfg?.models ?? []) {
+        const mid = typeof m?.id === 'string' ? m.id.trim() : '';
+        if (!mid) continue;
+        const id = mid.includes('/') ? mid : `${provider}/${mid}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const supportsThinking = m.reasoning !== false;
+        out.push({
+          id,
+          label: typeof m.name === 'string' && m.name.trim() && m.name.trim() !== mid ? `${m.name.trim()} (${id})` : id,
+          defaultEffort: null,
+          supportedEfforts: supportsThinking ? [...PI_EFFORTS] : [],
+        });
+      }
+    }
+  } catch {
+    // ignore invalid models.json
+  }
+  return out;
+}
+
 function isAuthFailureMessage(msg: string): boolean {
   return /oauth|unauthoriz|authenticat|401|refresh token|sign in again|login_expired|not logged in/i.test(msg);
 }
@@ -489,12 +687,12 @@ const MCP_TOOL_PHASE_LABELS: Record<string, string> = {
   undo_run: '正在撤销上一次写入…',
 };
 
-/** Maps any raw MCP tool name (with optional `mcp__idid__` / `idid.` / `idid:` prefix) to a plain human-friendly phase message. */
+/** Maps any raw MCP tool name (with optional `mcp__idid__` / `idid_` / `idid.` / `idid:` prefix) to a plain human-friendly phase message. */
 export function formatMcpToolPhase(rawToolName: string): string {
   const cleaned = rawToolName
     .trim()
     .replace(/^mcp__[^_]+__/, '')
-    .replace(/^idid[.:/]/, '')
+    .replace(/^idid[._:/]+/, '')
     .toLowerCase();
   return MCP_TOOL_PHASE_LABELS[cleaned] ?? `正在调用工具：${cleaned || rawToolName}`;
 }
@@ -695,19 +893,242 @@ function parseAgyEvent(line: string): ParsedStreamEvent {
   }
 }
 
+function parseOpenCodeEvent(line: string): ParsedStreamEvent {
+  const trimmed = line.trim();
+  if (!trimmed) return { phase: null };
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    const part = obj.part as Record<string, unknown> | undefined;
+
+    if (type === 'step_start') return { phase: '正在读取会话与事项上下文…' };
+    if (type === 'tool_use') {
+      const tool = String(part?.tool ?? obj.tool ?? obj.name ?? 'idid');
+      return { phase: formatMcpToolPhase(tool) };
+    }
+    if (type === 'text') {
+      const txt = typeof part?.text === 'string' ? part.text.trim() : typeof obj.text === 'string' ? obj.text.trim() : '';
+      return { phase: txt ? txt.slice(0, 120) : null };
+    }
+    if (type === 'step_finish') {
+      const tok = (part?.tokens ?? obj.tokens) as Record<string, unknown> | undefined;
+      if (tok && typeof tok === 'object') {
+        const cache = tok.cache as Record<string, unknown> | undefined;
+        const inputTokens = numField(tok.input);
+        const outputTokens = numField(tok.output) + numField(tok.reasoning);
+        const cacheReadTokens = numField(cache?.read);
+        const cacheWriteTokens = numField(cache?.write);
+        const explicitTotal = numField(tok.total);
+        const totalTokens =
+          explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+        const rawCost = part?.cost ?? obj.cost;
+        const costUsd = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null;
+        if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+          return {
+            phase: null,
+            usage: {
+              mode: 'add',
+              inputTokens,
+              outputTokens,
+              ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+              ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+              totalTokens,
+              ...(costUsd !== null ? { costUsd } : {}),
+            },
+          };
+        }
+      }
+      return { phase: null };
+    }
+    if (type === 'error') {
+      const errObj = obj.error as Record<string, unknown> | undefined;
+      const errData = errObj?.data as Record<string, unknown> | undefined;
+      const msg = String(
+        errData?.message ?? errObj?.message ?? errObj?.name ?? obj.message ?? 'OpenCode returned an error',
+      );
+      return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg };
+    }
+    return { phase: null };
+  } catch {
+    return { phase: trimmed.length <= 140 ? trimmed : `${trimmed.slice(0, 140)}…` };
+  }
+}
+
+function parsePiEvent(line: string): ParsedStreamEvent {
+  const trimmed = line.trim();
+  if (!trimmed) return { phase: null };
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    if (type === 'session' || type === 'agent_start') return { phase: '已连接 Pi CLI，开始分析…' };
+    if (type === 'turn_start') return { phase: '正在读取会话与事项上下文…' };
+    if (type === 'tool_execution_start') {
+      const tool = String(obj.toolName ?? obj.tool ?? 'idid');
+      return { phase: formatMcpToolPhase(tool) };
+    }
+    if (type === 'message_end') {
+      const msg = obj.message as Record<string, unknown> | undefined;
+      if (!msg || msg.role !== 'assistant') return { phase: null };
+      let usage: ParsedUsageDelta | undefined;
+      const u = msg.usage as Record<string, unknown> | undefined;
+      if (u && typeof u === 'object') {
+        const inputTokens = numField(u.input ?? u.inputTokens);
+        const outputTokens = numField(u.output ?? u.outputTokens);
+        const cacheReadTokens = numField(u.cacheRead ?? u.cache_read);
+        const cacheWriteTokens = numField(u.cacheWrite ?? u.cache_write);
+        const explicitTotal = numField(u.totalTokens ?? u.total);
+        const totalTokens =
+          explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+        const costObj = u.cost as Record<string, unknown> | number | undefined;
+        const rawCost = typeof costObj === 'number' ? costObj : costObj?.total;
+        const costUsd = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null;
+        if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+          usage = {
+            mode: 'add',
+            inputTokens,
+            outputTokens,
+            ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+            ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+            totalTokens,
+            ...(costUsd !== null ? { costUsd } : {}),
+          };
+        }
+      }
+      const stopReason = String(msg.stopReason ?? '');
+      if (stopReason === 'error' || stopReason === 'aborted') {
+        const errMsg =
+          typeof msg.errorMessage === 'string' && msg.errorMessage.trim()
+            ? msg.errorMessage.trim()
+            : `Pi run ended with ${stopReason}`;
+        return { phase: `执行失败：${errMsg.slice(0, 140)}`, fatalError: errMsg, ...(usage ? { usage } : {}) };
+      }
+      let textSnippet: string | null = null;
+      if (typeof msg.content === 'string' && msg.content.trim()) {
+        textSnippet = msg.content.trim().slice(0, 120);
+      } else if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (typeof part === 'object' && part !== null) {
+            const rec = part as Record<string, unknown>;
+            if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
+              textSnippet = rec.text.trim().slice(0, 120);
+              break;
+            }
+          }
+        }
+      }
+      return { phase: textSnippet, ...(usage ? { usage } : {}) };
+    }
+    if (type === 'auto_retry_end' && obj.success === false) {
+      const errMsg = String(obj.finalError ?? 'Pi auto-retry failed');
+      return { phase: `执行失败：${errMsg.slice(0, 140)}`, fatalError: errMsg };
+    }
+    if (type === 'agent_settled' && obj.aborted === true) {
+      return { phase: '执行失败：Pi run aborted', fatalError: 'Pi run aborted' };
+    }
+    if (type === 'error') {
+      const errMsg = String(obj.message ?? obj.error ?? 'Pi returned an error');
+      return { phase: `执行失败：${errMsg.slice(0, 140)}`, fatalError: errMsg };
+    }
+    return { phase: null };
+  } catch {
+    return { phase: trimmed.length <= 140 ? trimmed : `${trimmed.slice(0, 140)}…` };
+  }
+}
+
+function parseDshEvent(line: string): ParsedStreamEvent {
+  const trimmed = line.trim();
+  if (!trimmed) return { phase: null };
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const type = String(obj.type ?? '');
+    if (type === 'session') return { phase: '已连接 DeepSeek Harness，开始分析…' };
+    if (type === 'status') {
+      const phase = String(obj.phase ?? '');
+      if (phase === 'turn_start') return { phase: '正在读取会话与事项上下文…' };
+      if (phase === 'step_end') {
+        const u = obj.usage as Record<string, unknown> | undefined;
+        if (u && typeof u === 'object') {
+          const inputTokens = numField(u.inputTokens ?? u.input_tokens);
+          const outputTokens = numField(u.outputTokens ?? u.output_tokens);
+          const cacheReadTokens = numField(u.cacheReadTokens ?? u.cache_read_tokens);
+          const cacheWriteTokens = numField(u.cacheWriteTokens ?? u.cache_write_tokens);
+          const explicitTotal = numField(u.totalTokens ?? u.total_tokens);
+          const totalTokens =
+            explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+          if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+            return {
+              phase: null,
+              usage: {
+                mode: 'add',
+                inputTokens,
+                outputTokens,
+                ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+                ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+                totalTokens,
+              },
+            };
+          }
+        }
+        return { phase: null };
+      }
+      if (phase === 'turn_end') {
+        const reason = obj.reason as Record<string, unknown> | undefined;
+        const kind = String(reason?.kind ?? '');
+        if (kind === 'error') {
+          const errObj = reason?.error as Record<string, unknown> | undefined;
+          const msg = String(errObj?.message ?? errObj?.code ?? 'DSH turn failed');
+          return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg };
+        }
+        if (kind === 'cancelled' || kind === 'canceled' || kind === 'aborted') {
+          return { phase: '执行失败：DSH turn cancelled', fatalError: 'DSH turn cancelled' };
+        }
+      }
+      return { phase: null };
+    }
+    if (type === 'tool_call') {
+      const tool = String(obj.tool ?? obj.name ?? 'idid');
+      return { phase: formatMcpToolPhase(tool) };
+    }
+    if (type === 'text' && typeof obj.text === 'string' && obj.text.trim()) {
+      return { phase: obj.text.trim().slice(0, 120) };
+    }
+    if (type === 'final') {
+      const reason = obj.reason as Record<string, unknown> | undefined;
+      if (reason?.kind === 'error') {
+        const errObj = reason.error as Record<string, unknown> | undefined;
+        const msg = String(errObj?.message ?? errObj?.code ?? 'DSH run failed');
+        return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg };
+      }
+      const txt = typeof obj.text === 'string' ? obj.text.trim() : '';
+      return { phase: txt ? txt.slice(0, 140) : null };
+    }
+    if (type === 'error') {
+      const msg = String(obj.message ?? obj.error ?? 'DSH returned an error');
+      return { phase: `执行失败：${msg.slice(0, 140)}`, fatalError: msg };
+    }
+    return { phase: null };
+  } catch {
+    return { phase: trimmed.length <= 140 ? trimmed : `${trimmed.slice(0, 140)}…` };
+  }
+}
+
 /** Public stream-event parser helper for tests and diagnostics. */
 export function parseCliStreamEvent(cli: CliRunnerId, line: string): ParsedStreamEvent {
   if (cli === 'claude') return parseClaudeEvent(line);
   if (cli === 'agy') return parseAgyEvent(line);
+  if (cli === 'opencode') return parseOpenCodeEvent(line);
+  if (cli === 'pi') return parsePiEvent(line);
+  if (cli === 'dsh') return parseDshEvent(line);
   return parseCodexLikeEvent('Codex', line);
 }
 
-const claudeHelpCache = new Map<string, string | null>();
-function claudeSupportsFlag(binaryPath: string, flag: string): boolean {
-  let helpText = claudeHelpCache.get(binaryPath);
+const cliHelpCache = new Map<string, string | null>();
+function cliSupportsFlag(binaryPath: string, helpArgs: string[], flag: string, fallbackWhenUnavailable = true): boolean {
+  const key = `${binaryPath}\0${helpArgs.join(' ')}`;
+  let helpText = cliHelpCache.get(key);
   if (helpText === undefined) {
     try {
-      const target = resolveSpawnTarget(binaryPath, ['--help']);
+      const target = resolveSpawnTarget(binaryPath, helpArgs);
       const res = spawnSync(target.cmd, target.args, {
         encoding: 'utf8',
         timeout: 5000,
@@ -718,9 +1139,21 @@ function claudeSupportsFlag(binaryPath: string, flag: string): boolean {
     } catch {
       helpText = null;
     }
-    claudeHelpCache.set(binaryPath, helpText);
+    cliHelpCache.set(key, helpText);
   }
-  return helpText === null ? true : helpText.includes(flag);
+  return helpText === null ? fallbackWhenUnavailable : helpText.includes(flag);
+}
+
+function claudeSupportsFlag(binaryPath: string, flag: string): boolean {
+  return cliSupportsFlag(binaryPath, ['--help'], flag, true);
+}
+
+function opencodeRunSupportsFlag(binaryPath: string, flag: string): boolean {
+  return cliSupportsFlag(binaryPath, ['run', '--help'], flag, false);
+}
+
+function piSupportsFlag(binaryPath: string, flag: string): boolean {
+  return cliSupportsFlag(binaryPath, ['--help'], flag, false);
 }
 
 function ensureAgyIdidMcp(binaryPath: string, nodeBin: string, argsForMcp: string[], home: string): void {
@@ -864,6 +1297,7 @@ const RUNNER_SPECS: readonly RunnerSpec[] = [
       }
       return seed;
     },
+    listAsyncModels: () => ({ args: ['models'], parse: parseAgyModelsOutput }),
     buildSpawn(ctx) {
       const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
       if (ctx.allowSideEffects) {
@@ -959,6 +1393,199 @@ const RUNNER_SPECS: readonly RunnerSpec[] = [
       return { cmd: ctx.binaryPath, args, stdinText: ctx.prompt, cleanupFiles: [tmpMcpFile], cwd: ctx.repoDir };
     },
     parseEvent: parseClaudeEvent,
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode CLI',
+    binaries: ['opencode'],
+    loginCommand: 'opencode auth login',
+    effortSupported: true,
+    allowCustomModel: true,
+    inspectDefaults(home) {
+      const model = readOpenCodeDefaultModel(home);
+      return {
+        defaultModel: model,
+        defaultModelLabel: model ?? 'OpenCode 默认模型',
+        defaultEffort: null,
+      };
+    },
+    listLocalModels(home) {
+      const def = readOpenCodeDefaultModel(home);
+      if (!def) return [];
+      return [
+        {
+          id: def,
+          label: `${def}（当前默认）`,
+          defaultEffort: null,
+          supportedEfforts: [...OPENCODE_EFFORTS],
+        },
+      ];
+    },
+    listAsyncModels: () => ({ args: ['models'], parse: parseOpenCodeModelsOutput }),
+    buildSpawn(ctx) {
+      const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
+      const inlineConfig = JSON.stringify({
+        mcp: {
+          idid: {
+            type: 'local',
+            command: [process.execPath, ...argsForMcp],
+            enabled: true,
+          },
+        },
+      });
+      const args = ['run', '--format', 'json'];
+      if (!ctx.allowSideEffects) {
+        args.push('--auto', '--pure');
+      } else {
+        // OpenCode 1.19.6+ added `--auto`; older 1.15.x uses `--dangerously-skip-permissions`.
+        if (opencodeRunSupportsFlag(ctx.binaryPath, '--auto')) {
+          args.push('--auto');
+        } else if (opencodeRunSupportsFlag(ctx.binaryPath, '--dangerously-skip-permissions')) {
+          args.push('--dangerously-skip-permissions');
+        }
+        if (opencodeRunSupportsFlag(ctx.binaryPath, '--pure')) {
+          args.push('--pure');
+        }
+      }
+      if (ctx.model) args.push('-m', ctx.model);
+      if (ctx.effort) args.push('--variant', ctx.effort);
+      return {
+        cmd: ctx.binaryPath,
+        args,
+        stdinText: ctx.prompt,
+        cleanupFiles: [],
+        env: { OPENCODE_CONFIG_CONTENT: inlineConfig },
+        cwd: ctx.repoDir,
+      };
+    },
+    parseEvent: parseOpenCodeEvent,
+  },
+  {
+    id: 'pi',
+    name: 'Pi CLI',
+    binaries: ['pi'],
+    loginCommand: 'pi auth login',
+    effortSupported: true,
+    allowCustomModel: true,
+    inspectDefaults(home) {
+      const defs = readPiDefaults(home);
+      return {
+        defaultModel: defs.defaultModel,
+        defaultModelLabel: defs.defaultModel ?? 'Pi 默认模型',
+        defaultEffort: defs.defaultEffort,
+      };
+    },
+    listLocalModels(home) {
+      return readPiLocalModels(home);
+    },
+    listAsyncModels: () => ({ args: ['--list-models'], parse: parsePiModelsOutput }),
+    buildSpawn(ctx) {
+      const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
+      const tmpWorkDir = join(tmpdir(), `idid-pi-${ctx.jobId}`);
+      const piDir = join(tmpWorkDir, '.pi');
+      mkdirSync(piDir, { recursive: true });
+      writeFileSync(
+        join(piDir, 'mcp.json'),
+        JSON.stringify(
+          {
+            mcpServers: {
+              idid: {
+                command: process.execPath,
+                args: argsForMcp,
+                exposure: 'direct',
+                timeout: 120,
+              },
+            },
+            autoEnableCodemode: false,
+          },
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
+
+      // Probe modern `@earendil-works/pi-coding-agent` native MCP flags; fall back safely on legacy Pi.
+      const hasApprove = !ctx.allowSideEffects || piSupportsFlag(ctx.binaryPath, '--approve');
+      const hasNoExtensions = !ctx.allowSideEffects || piSupportsFlag(ctx.binaryPath, '--no-extensions');
+      const hasNoSkills = !ctx.allowSideEffects || piSupportsFlag(ctx.binaryPath, '--no-skills');
+      const hasNoContext = !ctx.allowSideEffects || piSupportsFlag(ctx.binaryPath, '--no-context-files');
+      const hasTools = !ctx.allowSideEffects || piSupportsFlag(ctx.binaryPath, '--tools');
+
+      const args = ['-p', '--mode', 'json', '--no-session'];
+      if (hasApprove) args.push('--approve');
+      // Isolate from broken user extensions in `~/.pi/agent/extensions/` while keeping Pi's built-in MCP loader.
+      if (hasApprove && hasNoExtensions) args.push('--no-extensions', '-e', 'builtin:mcp');
+      if (hasNoSkills) args.push('--no-skills');
+      if (hasNoContext) args.push('--no-context-files');
+      if (hasApprove && hasTools) args.push('--tools', 'mcp__idid__*');
+      if (ctx.model) args.push('--model', ctx.model);
+      if (ctx.effort) args.push('--thinking', ctx.effort);
+      return {
+        cmd: ctx.binaryPath,
+        args,
+        stdinText: ctx.prompt,
+        cleanupFiles: [],
+        cleanupDirs: [tmpWorkDir],
+        cwd: tmpWorkDir,
+      };
+    },
+    parseEvent: parsePiEvent,
+  },
+  {
+    id: 'dsh',
+    name: 'DeepSeek Harness',
+    binaries: ['dsh'],
+    loginCommand: 'export DEEPSEEK_API_KEY=...',
+    effortSupported: false,
+    allowCustomModel: false,
+    inspectDefaults() {
+      return {
+        defaultModel: null,
+        defaultModelLabel: 'DSH headless 配置（需 DEEPSEEK_API_KEY 或 .env）',
+        defaultEffort: null,
+      };
+    },
+    listLocalModels() {
+      return [];
+    },
+    buildSpawn(ctx) {
+      const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
+      const tmpPatchFile = join(tmpdir(), `idid-dsh-patch-${ctx.jobId}.yml`);
+      const patchYaml = [
+        '- insert:',
+        '    - id: mcp-idid',
+        '      name: "@deepseek-ai/dsh-mcp-client"',
+        '      config:',
+        '        serverName: "idid"',
+        '        transport: "stdio"',
+        `        command: ${JSON.stringify(process.execPath)}`,
+        `        args: ${JSON.stringify(argsForMcp)}`,
+        '        toolCallTimeoutMs: 120000',
+        '        startupTimeoutMs: 20000',
+        '        failOnStartupError: true',
+        '        toolLoading: "eager"',
+        '',
+      ].join('\n');
+      writeFileSync(tmpPatchFile, patchYaml, { mode: 0o600 });
+      const args = [
+        '--profile',
+        'headless',
+        '--patch',
+        tmpPatchFile,
+        '--json',
+        '--approval-policy',
+        'never',
+        '-',
+      ];
+      return {
+        cmd: ctx.binaryPath,
+        args,
+        stdinText: ctx.prompt,
+        cleanupFiles: [tmpPatchFile],
+        cwd: ctx.repoDir,
+      };
+    },
+    parseEvent: parseDshEvent,
   },
 ];
 
@@ -1164,8 +1791,8 @@ export class JobManager {
   private readonly killTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly listeners = new Map<string, Set<JobListener>>();
   private readonly claimedRunIds = new Set<string>();
-  private agyModelsCache: { fetchedAt: number; models: ModelOption[] } | null = null;
-  private agyModelsInflight: Promise<ModelOption[]> | null = null;
+  private readonly modelsCache = new Map<CliRunnerId, { fetchedAt: number; models: ModelOption[] }>();
+  private readonly modelsInflight = new Map<CliRunnerId, Promise<ModelOption[]>>();
 
   constructor(opts: JobManagerOptions) {
     this.db = opts.db;
@@ -1182,29 +1809,35 @@ export class JobManager {
     return this.detectFn();
   }
 
-  private refreshAgyModelsAsync(binaryPath: string): Promise<ModelOption[]> {
-    if (this.agyModelsInflight) return this.agyModelsInflight;
+  private refreshModelsAsync(
+    id: CliRunnerId,
+    binaryPath: string,
+    spec: RunnerSpec,
+    asyncSpec: { args: string[]; parse: (stdout: string) => ModelOption[] },
+  ): Promise<ModelOption[]> {
+    const existing = this.modelsInflight.get(id);
+    if (existing) return existing;
     const promise = new Promise<ModelOption[]>((resolvePromise) => {
-      const target = resolveSpawnTarget(binaryPath, ['models']);
+      const target = resolveSpawnTarget(binaryPath, asyncSpec.args);
       execFile(
         target.cmd,
         target.args,
-        { env: process.env, timeout: 25_000, maxBuffer: 512 * 1024, shell: target.shell, windowsHide: true },
+        { env: process.env, timeout: 25_000, maxBuffer: 1024 * 1024, shell: target.shell, windowsHide: true },
         (err, stdout) => {
-          this.agyModelsInflight = null;
+          this.modelsInflight.delete(id);
           if (!err && stdout) {
-            const parsed = parseAgyModelsOutput(stdout);
+            const parsed = asyncSpec.parse(stdout);
             if (parsed.length > 0) {
-              this.agyModelsCache = { fetchedAt: Date.now(), models: parsed };
+              this.modelsCache.set(id, { fetchedAt: Date.now(), models: parsed });
               resolvePromise(parsed);
               return;
             }
           }
-          resolvePromise(this.agyModelsCache?.models ?? SPEC_BY_ID.get('agy')!.listLocalModels(this.home));
+          resolvePromise(this.modelsCache.get(id)?.models ?? spec.listLocalModels(this.home));
         },
       );
     });
-    this.agyModelsInflight = promise;
+    this.modelsInflight.set(id, promise);
     return promise;
   }
 
@@ -1212,7 +1845,8 @@ export class JobManager {
     const spec = SPEC_BY_ID.get(id);
     if (!spec) throw new InputError(`unknown runner: ${id}`);
 
-    if (id !== 'agy') {
+    const asyncSpec = spec.listAsyncModels?.();
+    if (!asyncSpec) {
       return {
         runnerId: id,
         models: spec.listLocalModels(this.home),
@@ -1222,22 +1856,23 @@ export class JobManager {
     }
 
     const now = Date.now();
-    if (this.agyModelsCache && now - this.agyModelsCache.fetchedAt < AGY_MODELS_TTL_MS) {
-      return { runnerId: 'agy', models: this.agyModelsCache.models, loading: false, cached: true };
+    const cached = this.modelsCache.get(id);
+    if (cached && now - cached.fetchedAt < MODELS_TTL_MS) {
+      return { runnerId: id, models: cached.models, loading: false, cached: true };
     }
 
-    const detectedAgy = this.detect().find((r) => r.id === 'agy');
+    const detected = this.detect().find((r) => r.id === id);
     const fallback = spec.listLocalModels(this.home);
-    if (!detectedAgy?.installed || !detectedAgy.path || this.isMockSpawn) {
-      return { runnerId: 'agy', models: fallback, loading: false, cached: false };
+    if (!detected?.installed || !detected.path || this.isMockSpawn) {
+      return { runnerId: id, models: fallback, loading: false, cached: false };
     }
 
-    const inflight = this.refreshAgyModelsAsync(detectedAgy.path);
+    const inflight = this.refreshModelsAsync(id, detected.path, spec, asyncSpec);
     if (opts.fast) {
-      return { runnerId: 'agy', models: fallback, loading: true, cached: false };
+      return { runnerId: id, models: fallback, loading: true, cached: false };
     }
     const fetched = await inflight;
-    return { runnerId: 'agy', models: fetched, loading: false, cached: this.agyModelsCache !== null };
+    return { runnerId: id, models: fetched, loading: false, cached: this.modelsCache.has(id) };
   }
 
   list(): RunnerJob[] {
@@ -1256,14 +1891,14 @@ export class JobManager {
     return this.runningJobs()[0];
   }
 
-  findConflict(pluginId: string, topicId?: string): { reason: string; job?: RunnerJob } | null {
+  findConflict(pluginId: string, topicId?: string, scope?: ScopeFilter): { reason: string; job?: RunnerJob } | null {
     const running = this.runningJobs();
     if (running.length >= MAX_CONCURRENT_JOBS) {
       return {
         reason: `当前已有 ${running.length} 个任务并行运行（上限 ${MAX_CONCURRENT_JOBS} 个），请等待其中一个完成后再启动`,
       };
     }
-    const profile = jobConflictProfile(pluginId, topicId);
+    const profile = jobConflictProfile(pluginId, topicId, scope);
     for (const active of running) {
       const activeProfile = jobConflictProfile(active.pluginId, active.targetKey.startsWith('topic-progress:') ? active.targetKey.slice('topic-progress:'.length) : undefined);
       if (profile.lockDomain && activeProfile.lockDomain === profile.lockDomain) {
@@ -1323,15 +1958,17 @@ export class JobManager {
     focus?: string;
     lang?: 'zh' | 'en';
     force?: boolean;
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
     trigger?: 'manual' | 'schedule';
     mode?: RunBatchMode;
     batchSize?: number;
   }): RunnerJob {
-    const conflict = this.findConflict(opts.pluginId, opts.topicId);
+    const conflict = this.findConflict(opts.pluginId, opts.topicId, opts.scope);
     if (conflict) {
       throw new InputError(conflict.reason);
     }
-    const profile = jobConflictProfile(opts.pluginId, opts.topicId);
+    const profile = jobConflictProfile(opts.pluginId, opts.topicId, opts.scope);
 
     const detected = this.detect();
     const preferred = opts.cliOverride ?? opts.runnerConfig.cli;
@@ -1363,6 +2000,8 @@ export class JobManager {
       focus: opts.focus,
       lang: opts.lang,
       force: opts.force,
+      scope: opts.scope,
+      scopeConfig: opts.scopeConfig,
       dbPath: this.dbPath,
       db: this.db,
       timezone: this.timezone,
@@ -1483,9 +2122,10 @@ export class JobManager {
       const resolvedSpawn = this.isMockSpawn
         ? { cmd: spawnSpec.cmd, args: spawnSpec.args, shell: false }
         : resolveSpawnTarget(spawnSpec.cmd, spawnSpec.args);
+      const childEnv = spawnSpec.env ? { ...process.env, ...spawnSpec.env } : process.env;
       const child = this.spawnFn(resolvedSpawn.cmd, resolvedSpawn.args, {
         cwd: spawnSpec.cwd,
-        env: process.env,
+        env: childEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         ...(resolvedSpawn.shell ? { shell: true } : {}),
         windowsHide: true,
@@ -1502,6 +2142,13 @@ export class JobManager {
         for (const file of spawnSpec.cleanupFiles) {
           try {
             unlinkSync(file);
+          } catch {
+            // ignore
+          }
+        }
+        for (const dir of spawnSpec.cleanupDirs ?? []) {
+          try {
+            rmSync(dir, { recursive: true, force: true });
           } catch {
             // ignore
           }

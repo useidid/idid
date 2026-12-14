@@ -24,6 +24,7 @@ import type {
   CalendarResponse,
   CalendarSessionItem,
   OverviewResponse,
+  ScopeFilter,
   TopicStatus,
 } from '../api.ts';
 import { useI18n } from '../i18n.ts';
@@ -37,6 +38,7 @@ interface ReviewPageProps {
   groupBy: 'topic' | 'repo';
   groupByPinned: boolean;
   agentFilter: string;
+  workScope?: ScopeFilter;
   gap: number;
   refreshKey: number;
   onTabChange: (tab: ReviewTab) => void;
@@ -106,6 +108,7 @@ export function ReviewPage({
   groupBy,
   groupByPinned,
   agentFilter,
+  workScope = 'all',
   gap,
   refreshKey,
   onTabChange,
@@ -198,7 +201,7 @@ export function ReviewPage({
 
     const calRangeFrom = tab === 'month' ? startOfLocalWeekMonday(fromMs) : fromMs;
     const calRangeTo = tab === 'month' ? startOfLocalWeekMonday(toMs - 1) + 7 * 86_400_000 : toMs;
-    const cacheKey = `${refreshKey}|${tab}|${fromMs}|${toMs}|${gap}|${groupBy}|${agentFilter}`;
+    const cacheKey = `${refreshKey}|${tab}|${fromMs}|${toMs}|${gap}|${groupBy}|${agentFilter}|${workScope}`;
 
     const cached = reviewCache.get(cacheKey);
     if (cached) {
@@ -208,7 +211,7 @@ export function ReviewPage({
     } else {
       setLoading(true);
       Promise.all([
-        api.overview({ from: fromMs, to: toMs, gap, groupBy, agent: agentParam, compact: true }, ctrl.signal),
+        api.overview({ from: fromMs, to: toMs, gap, groupBy, agent: agentParam, scope: workScope, compact: true }, ctrl.signal),
         api.calendar(
           {
             view: tab,
@@ -217,6 +220,7 @@ export function ReviewPage({
             gap,
             groupBy,
             agent: agentParam,
+            scope: workScope,
           },
           ctrl.signal,
         ),
@@ -242,16 +246,16 @@ export function ReviewPage({
     if (tab === 'day') {
       const prevFrom = fromMs - 86_400_000;
       const prevTo = fromMs;
-      const prevKey = `${refreshKey}|day|${prevFrom}|${prevTo}|${gap}|${groupBy}|${agentFilter}`;
+      const prevKey = `${refreshKey}|day|${prevFrom}|${prevTo}|${gap}|${groupBy}|${agentFilter}|${workScope}`;
       if (!reviewCache.has(prevKey)) {
         prefetchTimer = setTimeout(() => {
           Promise.all([
             api.overview(
-              { from: prevFrom, to: prevTo, gap, groupBy, agent: agentParam, compact: true },
+              { from: prevFrom, to: prevTo, gap, groupBy, agent: agentParam, scope: workScope, compact: true },
               prefetchCtrl.signal,
             ),
             api.calendar(
-              { view: 'day', from: prevFrom, to: prevTo, gap, groupBy, agent: agentParam },
+              { view: 'day', from: prevFrom, to: prevTo, gap, groupBy, agent: agentParam, scope: workScope },
               prefetchCtrl.signal,
             ),
           ])
@@ -272,7 +276,7 @@ export function ReviewPage({
       if (prefetchTimer) clearTimeout(prefetchTimer);
       prefetchCtrl.abort();
     };
-  }, [tab, fromMs, toMs, gap, groupBy, agentFilter, refreshKey, onToast]);
+  }, [tab, fromMs, toMs, gap, groupBy, agentFilter, workScope, refreshKey, onToast]);
 
   // Zero-model cold-start fallback: when user has not manually chosen groupBy,
   // auto-switch to 'repo' if >= 80% of sessions in current window are unclassified (or 0 classified),

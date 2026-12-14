@@ -1,0 +1,16 @@
+{
+  "name": "idid-desktop",
+  "version": "0.2.1",
+  "private": true,
+  "type": "module",
+  "description": "Experimental Tauri 2 desktop shell for idid (not published to npm).",
+  "scripts": {
+    "prepare:sidecar": "node scripts/prepare-sidecar.mjs",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

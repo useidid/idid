@@ -10,7 +10,7 @@ import {
   startOfLocalMonth,
   startOfLocalWeekMonday,
 } from '../api.ts';
-import type { OverviewResponse } from '../api.ts';
+import type { OverviewResponse, ScopeFilter } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentMark, getAgentMeta } from './AgentBadge.tsx';
 import { IdidLogo, drawIdidLogoOnCanvas } from './IdidLogo.tsx';
@@ -24,6 +24,8 @@ interface ShareCardModalProps {
   anchorMs: number;
   customLabel?: string;
   gap: number;
+  workScope?: ScopeFilter;
+  hasScopeConfig?: boolean;
   onClose: () => void;
   onToast: (msg: string) => void;
 }
@@ -78,12 +80,15 @@ export function ShareCardModal({
   anchorMs: initialAnchorMs,
   customLabel,
   gap,
+  workScope = 'all',
+  hasScopeConfig = false,
   onClose,
   onToast,
 }: ShareCardModalProps) {
   const { isEn, bi, fmtDurationLong, fmtFullDate, fmtWeekPeriod, fmtMonthPeriod, fmtPeakHours } = useI18n();
   const [cardTheme, setCardTheme] = useState<'light' | 'dark'>('light');
   const [period, setPeriod] = useState<ShareCardPeriod>(initialPeriod);
+  const [cardScope, setCardScope] = useState<ScopeFilter>(workScope);
   const [activeAnchorMs, setActiveAnchorMs] = useState<number>(initialAnchorMs);
   const [data, setData] = useState<OverviewResponse | null>(initialOverview);
   const [loading, setLoading] = useState(false);
@@ -92,22 +97,31 @@ export function ShareCardModal({
   useEffect(() => {
     if (!open) return;
     setPeriod(initialPeriod);
+    setCardScope(workScope);
     setActiveAnchorMs(initialAnchorMs);
     setData(initialOverview);
-  }, [open, initialPeriod, initialAnchorMs, initialOverview]);
+  }, [open, initialPeriod, workScope, initialAnchorMs, initialOverview]);
 
-  const handleSelectPeriod = async (next: 'day' | 'week' | 'month') => {
-    const nowAnchor = Date.now();
-    setPeriod(next);
-    setActiveAnchorMs(nowAnchor);
+  const fetchCardOverview = async (
+    nextPeriod: ShareCardPeriod,
+    nextScope: ScopeFilter,
+    nextAnchorMs: number,
+  ) => {
     setLoading(true);
     try {
-      const { from, to } = periodBounds(next, nowAnchor);
+      const bounds =
+        nextPeriod === 'custom' && initialOverview
+          ? {
+              from: initialOverview.stats.from,
+              to: initialOverview.stats.to,
+            }
+          : periodBounds(nextPeriod === 'custom' ? 'week' : nextPeriod, nextAnchorMs);
       const ov = await api.overview({
-        from,
-        to,
+        from: bounds.from,
+        to: bounds.to,
         gap,
         groupBy: data?.groupBy ?? initialOverview?.groupBy ?? 'topic',
+        scope: nextScope,
         compact: true,
       });
       setData(ov);
@@ -117,6 +131,21 @@ export function ShareCardModal({
       setLoading(false);
     }
   };
+
+  const handleSelectPeriod = async (next: 'day' | 'week' | 'month') => {
+    const nowAnchor = Date.now();
+    setPeriod(next);
+    setActiveAnchorMs(nowAnchor);
+    await fetchCardOverview(next, cardScope, nowAnchor);
+  };
+
+  const handleSelectScope = async (nextScope: ScopeFilter) => {
+    if (nextScope === cardScope) return;
+    setCardScope(nextScope);
+    await fetchCardOverview(period, nextScope, activeAnchorMs);
+  };
+
+  const showScopeToggle = hasScopeConfig || workScope !== 'all';
 
   if (!open || !data) return null;
 
@@ -355,6 +384,34 @@ export function ShareCardModal({
                 </button>
               ))}
             </div>
+            {showScopeToggle && (
+              <div
+                className="mac-seg"
+                data-testid="share-card-scope-seg"
+                role="tablist"
+                aria-label={bi('筛选画像卡范围', 'Card scope')}
+              >
+                {(
+                  [
+                    ['all', bi('全部', 'All')],
+                    ['work', bi('工作', 'Work')],
+                    ['personal', bi('个人', 'Personal')],
+                  ] as const
+                ).map(([s, label]) => (
+                  <button
+                    key={s}
+                    type="button"
+                    role="tab"
+                    aria-selected={cardScope === s}
+                    className={`mac-seg-btn ${cardScope === s ? 'on' : ''}`}
+                    disabled={loading}
+                    onClick={() => void handleSelectScope(s)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="mac-seg">
               <button
                 type="button"

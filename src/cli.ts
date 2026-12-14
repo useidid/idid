@@ -283,7 +283,8 @@ const commands: Record<string, () => void | Promise<void>> = {
   },
 
   mcp() {
-    serveStdio(createMcpServer(open(), { timezone: values.tz }));
+    const configPath = values.config ? resolve(values.config) : undefined;
+    serveStdio(createMcpServer(open(), { timezone: values.tz, configPath }));
   },
 
   'install-skill'() {
@@ -331,6 +332,7 @@ const commands: Record<string, () => void | Promise<void>> = {
     const cfg = loadConfig(configPath);
     const schedCfg = resolvedScheduleConfig(cfg);
     const viaLauncher = process.env.IDID_LAUNCHER === '1';
+    const isDesktop = process.env.IDID_DESKTOP === '1';
 
     const { server, scheduler, startInitialLocalSync } = createHttpServer({
       db,
@@ -362,6 +364,10 @@ const commands: Record<string, () => void | Promise<void>> = {
     } else {
       console.log(`idid web server listening at ${localUrl} (db: ${values.db})`);
     }
+    if (isDesktop) {
+      // Machine-readable readiness line watched by the Tauri desktop shell.
+      console.log(`IDID_READY_URL=${localUrl}`);
+    }
     if (shouldAutoOpenBrowser({ bind, noOpen: values['no-open'] })) {
       openBrowserUrl(localUrl);
     }
@@ -390,14 +396,22 @@ const commands: Record<string, () => void | Promise<void>> = {
               `no local AI agent sessions found yet — run "npx useidid demo" (or "idid demo") for an instant preview with sample data`,
             );
           }
-          scheduler.start();
+          if (isDesktop) {
+            void scheduler.runStartupCatchUp({ skipSync: true }).finally(() => scheduler.start());
+          } else {
+            scheduler.start();
+          }
         },
       });
     } else {
       if (viaLauncher) {
         console.log(`[3/3] Ready (${initialCount} sessions indexed; background auto-sync active)`);
       }
-      scheduler.start();
+      if (isDesktop) {
+        void scheduler.runStartupCatchUp().finally(() => scheduler.start());
+      } else {
+        scheduler.start();
+      }
     }
 
     const shutdown = () => {

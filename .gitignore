@@ -4,6 +4,10 @@ web/node_modules/
 web/dist/
 dist/
 dist-pages/
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/resources/
+desktop/src-tauri/binaries/
 coverage/
 *.tsbuildinfo
 

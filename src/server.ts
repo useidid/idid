@@ -11,11 +11,23 @@ import {
   defaultConfigPath,
   hostsToSync,
   loadConfig,
+  normalizePrivacyCwd,
   resolvedRunnerConfig,
   resolvedScheduleConfig,
+  resolvedScopeConfig,
   saveConfig,
 } from './config.ts';
-import type { CliRunnerId, CliRunnerKind, Config, Host, PrivacyRule, RunnerConfig, ScheduleConfig } from './config.ts';
+import type {
+  CliRunnerId,
+  CliRunnerKind,
+  Config,
+  Host,
+  PrivacyRule,
+  RunnerConfig,
+  ScheduleConfig,
+  ScopeConfig,
+  ScopeRule,
+} from './config.ts';
 import { installSkills, listPlugins, preparePluginRun } from './core/plugins.ts';
 import { overview, readSession } from './core/read.ts';
 import { JobManager } from './core/runner.ts';
@@ -40,6 +52,8 @@ import {
   dismissStalledTopic,
   listInsights,
   mergeTopics,
+  setSessionIgnored,
+  setSessionManualScope,
   setTopicLinks,
   undoRun,
   unlockSessionTopicLinks,
@@ -53,6 +67,7 @@ import { InputError } from './errors.ts';
 import { enforcePrivacy } from './privacy.ts';
 import { redact } from './redact.ts';
 import { all } from './schema.ts';
+import { createScopeResolver, parseScopeFilter, parseWorkScope } from './scope.ts';
 import { syncHosts } from './sync/run.ts';
 import { parseTime } from './time.ts';
 import type { Agent, Insight, InsightBasis, Ms, TopicStatus } from './types.ts';
@@ -384,7 +399,7 @@ export function createHttpServer(opts: HttpServerOptions): {
             const scannedSessions = Number(
               (
                 opts.db
-                  .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main'`)
+                  .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main' AND ignored = 0`)
                   .get() as { n: number } | undefined
               )?.n ?? 0,
             );
@@ -402,7 +417,7 @@ export function createHttpServer(opts: HttpServerOptions): {
       const finalCount = Number(
         (
           opts.db
-            .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main'`)
+            .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main' AND ignored = 0`)
             .get() as { n: number } | undefined
         )?.n ?? syncState.scannedSessions,
       );
@@ -430,7 +445,7 @@ export function createHttpServer(opts: HttpServerOptions): {
     const totalSessions = Number(
       (
         opts.db
-          .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main'`)
+          .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main' AND ignored = 0`)
           .get() as { n: number } | undefined
       )?.n ?? 0,
     );
@@ -447,6 +462,7 @@ export function createHttpServer(opts: HttpServerOptions): {
     },
     isSyncing: () => syncing,
     jobs,
+    statePath: opts.dbPath !== ':memory:' ? join(dirname(opts.dbPath), 'scheduler-state.json') : undefined,
   });
 
   const applyHostAgentToggle = (
@@ -532,6 +548,15 @@ export function createHttpServer(opts: HttpServerOptions): {
         });
       }
 
+      const liveScopeConfig = (): ScopeConfig =>
+        opts.demoMode ? { defaultScope: 'none', rules: [] } : resolvedScopeConfig(loadServerConfig(opts.configPath));
+
+      // 0. GET /api/health
+      if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, { ok: true, desktop: process.env.IDID_DESKTOP === '1' });
+        return;
+      }
+
       // 1. GET /api/overview
       if (method === 'GET' && pathname === '/api/overview') {
         const now = Date.now();
@@ -555,7 +580,9 @@ export function createHttpServer(opts: HttpServerOptions): {
         }
         const agent = nonEmpty(qs.get('agent'));
         const host = nonEmpty(qs.get('host'));
-        const cacheKey = `overview|${from}|${to}|${tz}|${gap}|${staleDays}|${compact ? 1 : 0}|${rawGroupBy}|${agent ?? ''}|${host ?? ''}`;
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
+        const cacheKey = `overview|${from}|${to}|${tz}|${gap}|${staleDays}|${compact ? 1 : 0}|${rawGroupBy}|${agent ?? ''}|${host ?? ''}|${scope}`;
         const raw = getCachedForReq(cacheKey, () =>
           dashboardOverview(reqDb, {
             from,
@@ -565,6 +592,8 @@ export function createHttpServer(opts: HttpServerOptions): {
             groupBy: rawGroupBy,
             agent,
             host,
+            scope,
+            scopeConfig,
             staleDays,
             compact,
           }),
@@ -579,8 +608,10 @@ export function createHttpServer(opts: HttpServerOptions): {
         const gap = parsePositiveInt(qs.get('gap'), 10, 120);
         const agent = nonEmpty(qs.get('agent'));
         const host = nonEmpty(qs.get('host'));
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
         const todayKey = new Date().toISOString().slice(0, 13);
-        const cacheKey = `heatmap|${todayKey}|${weeks}|${tz}|${gap}|${agent ?? ''}|${host ?? ''}`;
+        const cacheKey = `heatmap|${todayKey}|${weeks}|${tz}|${gap}|${agent ?? ''}|${host ?? ''}|${scope}`;
         const raw = getCachedForReq(cacheKey, () =>
           heatmapStats(reqDb, {
             weeks,
@@ -588,6 +619,8 @@ export function createHttpServer(opts: HttpServerOptions): {
             presenceGapMinutes: gap,
             agent,
             host,
+            scope,
+            scopeConfig,
           }),
         );
         sendRawJson(res, 200, raw);
@@ -597,11 +630,15 @@ export function createHttpServer(opts: HttpServerOptions): {
       // 1b. GET /api/today-pulse
       if (method === 'GET' && pathname === '/api/today-pulse') {
         const gap = parsePositiveInt(qs.get('gap'), 10, 120);
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
         const now = Date.now();
         // Bucket cache key by minute so live ticks refresh smoothly without thrashing DB
         const minuteBucket = Math.floor(now / 60_000);
-        const cacheKey = `today-pulse|${tz}|${gap}|${minuteBucket}`;
-        const raw = getCachedForReq(cacheKey, () => todayPulse(reqDb, { now, timezone: tz, presenceGapMinutes: gap }));
+        const cacheKey = `today-pulse|${tz}|${gap}|${minuteBucket}|${scope}`;
+        const raw = getCachedForReq(cacheKey, () =>
+          todayPulse(reqDb, { now, timezone: tz, presenceGapMinutes: gap, scope, scopeConfig }),
+        );
         sendRawJson(res, 200, raw);
         return;
       }
@@ -623,7 +660,9 @@ export function createHttpServer(opts: HttpServerOptions): {
         const gap = parsePositiveInt(qs.get('gap'), 10, 120);
         const agent = nonEmpty(qs.get('agent'));
         const host = nonEmpty(qs.get('host'));
-        const cacheKey = `calendar|${rawView}|${from}|${to}|${tz}|${gap}|${rawGroupBy}|${agent ?? ''}|${host ?? ''}`;
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
+        const cacheKey = `calendar|${rawView}|${from}|${to}|${tz}|${gap}|${rawGroupBy}|${agent ?? ''}|${host ?? ''}|${scope}`;
         const raw = getCachedForReq(cacheKey, () =>
           calendarView(reqDb, {
             view: rawView,
@@ -633,6 +672,8 @@ export function createHttpServer(opts: HttpServerOptions): {
             groupBy: rawGroupBy,
             agent,
             host,
+            scope,
+            scopeConfig,
             presenceGapMinutes: gap,
           }),
         );
@@ -669,10 +710,14 @@ export function createHttpServer(opts: HttpServerOptions): {
         if (rawStatus !== undefined && !validTopicStatus(rawStatus)) {
           throw new InputError(`status must be active, done, stalled, or archived`);
         }
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
         const data = topicTree(reqDb, {
           status: rawStatus as TopicStatus | undefined,
           from: parseInstant(qs.get('from'), tz),
           to: parseInstant(qs.get('to'), tz),
+          scope,
+          scopeConfig,
         });
         sendJson(res, 200, data);
         return;
@@ -690,7 +735,8 @@ export function createHttpServer(opts: HttpServerOptions): {
         if (status !== undefined && !validTopicStatus(status)) {
           throw new InputError(`invalid status: ${String(status)}`);
         }
-        const created = upsertTopic(reqDb, { name, parentId, status, source: 'user' });
+        const scope = body.scope === undefined ? undefined : parseWorkScope(body.scope);
+        const created = upsertTopic(reqDb, { name, parentId, status, ...(scope !== undefined ? { scope } : {}), source: 'user' });
         sendJson(res, 201, { topic: created });
         return;
       }
@@ -795,7 +841,9 @@ export function createHttpServer(opts: HttpServerOptions): {
       if (topicMatch) {
         const id = decodeParam(topicMatch[1]!);
         if (method === 'GET') {
-          sendJson(res, 200, topicDetail(reqDb, id));
+          const scope = parseScopeFilter(qs.get('scope'));
+          const scopeConfig = liveScopeConfig();
+          sendJson(res, 200, topicDetail(reqDb, id, { scope, scopeConfig }));
           return;
         }
         if (method === 'PATCH') {
@@ -812,13 +860,21 @@ export function createHttpServer(opts: HttpServerOptions): {
           if (status !== undefined && !validTopicStatus(status)) {
             throw new InputError(`invalid status: ${String(status)}`);
           }
+          const scope = body.scope === undefined ? undefined : parseWorkScope(body.scope);
           const wantsUnlock = body.unlock === true || body.source === 'model';
-          if (wantsUnlock && name === undefined && parentId === undefined && status === undefined) {
+          if (wantsUnlock && name === undefined && parentId === undefined && status === undefined && scope === undefined) {
             const updated = unlockTopic(reqDb, id);
             sendJson(res, 200, { topic: updated });
             return;
           }
-          const updated = upsertTopic(reqDb, { id, name, parentId, status, source: 'user' });
+          const updated = upsertTopic(reqDb, {
+            id,
+            name,
+            parentId,
+            status,
+            ...(scope !== undefined ? { scope } : {}),
+            source: 'user',
+          });
           const finalTopic = wantsUnlock ? unlockTopic(reqDb, id) : updated;
           sendJson(res, 200, { topic: finalTopic });
           return;
@@ -888,6 +944,34 @@ export function createHttpServer(opts: HttpServerOptions): {
         return;
       }
 
+      const sessionScopeMatch = /^\/api\/sessions\/([^/]+)\/scope$/.exec(pathname);
+      if (sessionScopeMatch && method === 'PUT') {
+        const sessionId = decodeParam(sessionScopeMatch[1]!);
+        const body = await readJsonBody(req);
+        const manualScope = parseWorkScope(body.scope);
+        setSessionManualScope(reqDb, sessionId, manualScope);
+        const resolver = createScopeResolver(reqDb, liveScopeConfig());
+        sendJson(res, 200, {
+          sessionId,
+          manualScope,
+          resolvedScope: resolver.resolveSession(sessionId),
+          hasScopeConfig: resolver.hasScopeConfig,
+        });
+        return;
+      }
+
+      const sessionIgnoreMatch = /^\/api\/sessions\/([^/]+)\/ignore$/.exec(pathname);
+      if (sessionIgnoreMatch && method === 'PUT') {
+        const sessionId = decodeParam(sessionIgnoreMatch[1]!);
+        const body = await readJsonBody(req);
+        if (typeof body.ignored !== 'boolean') {
+          throw new InputError('ignored must be a boolean');
+        }
+        const result = setSessionIgnored(reqDb, sessionId, { ignored: body.ignored, source: 'user' });
+        sendJson(res, 200, result);
+        return;
+      }
+
       const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
       if (sessionMatch && method === 'GET') {
         const sessionId = decodeParam(sessionMatch[1]!);
@@ -947,8 +1031,22 @@ export function createHttpServer(opts: HttpServerOptions): {
           value: JSON.parse(row.value),
         }));
         const meta = reqDb
-          .prepare('SELECT agent, host, kind FROM sessions WHERE id = ?')
-          .get(sessionId) as { agent: string; host: string; kind: string } | undefined;
+          .prepare(
+            'SELECT agent, host, kind, manual_scope AS manualScope, ignored, ignored_source AS ignoredSource, ignored_at AS ignoredAt FROM sessions WHERE id = ?',
+          )
+          .get(sessionId) as
+          | {
+              agent: string;
+              host: string;
+              kind: string;
+              manualScope: string | null;
+              ignored: number;
+              ignoredSource: string | null;
+              ignoredAt: number | null;
+            }
+          | undefined;
+        const scopeResolver = createScopeResolver(reqDb, liveScopeConfig());
+        const resolvedScope = scopeResolver.resolveSession(sessionId);
         const modifiedFiles = all<{ path: string; edits: number }>(
           reqDb,
           `SELECT c.target AS path, COUNT(*) AS edits
@@ -967,6 +1065,11 @@ export function createHttpServer(opts: HttpServerOptions): {
           agent: meta?.agent ?? sessionId.split(':')[0] ?? 'agent',
           host: meta?.host ?? '',
           kind: meta?.kind ?? 'main',
+          manualScope: meta?.manualScope === 'work' || meta?.manualScope === 'personal' ? meta.manualScope : null,
+          resolvedScope,
+          ignored: Boolean(meta?.ignored),
+          ignoredSource: meta?.ignoredSource ?? null,
+          ignoredAt: meta?.ignoredAt ?? null,
         };
         sendJson(res, 200, { mode, ...data, session: sessionWithMeta, topicLinks, annotations, modifiedFiles });
         return;
@@ -976,11 +1079,15 @@ export function createHttpServer(opts: HttpServerOptions): {
       if (method === 'GET' && pathname === '/api/search') {
         const q = qs.get('q') ?? '';
         const limit = parsePositiveInt(qs.get('limit'), 30, 100);
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
         const data = searchMemory(reqDb, {
           q,
           limit,
           agent: nonEmpty(qs.get('agent')),
           host: nonEmpty(qs.get('host')),
+          scope,
+          scopeConfig,
         });
         sendJson(res, 200, data);
         return;
@@ -992,9 +1099,11 @@ export function createHttpServer(opts: HttpServerOptions): {
         if (rawKind !== undefined && !(ALL_INSIGHT_KINDS as readonly string[]).includes(rawKind)) {
           throw new InputError(`kind must be one of ${ALL_INSIGHT_KINDS.join(', ')}`);
         }
+        const scope = parseScopeFilter(qs.get('scope'));
         const limit = qs.get('limit') ? parsePositiveInt(qs.get('limit'), 50, 200) : undefined;
         const rawInsights = listInsights(reqDb, {
           kind: rawKind as Insight['kind'] | undefined,
+          scope,
           from: parseInstant(qs.get('from'), tz),
           to: parseInstant(qs.get('to'), tz),
           limit,
@@ -1054,8 +1163,10 @@ export function createHttpServer(opts: HttpServerOptions): {
           spans: [],
           stats: { timezone: tz, presenceGapMinutes: 10 },
         };
+        const scope = parseScopeFilter(body.scope);
         const written = writeInsight(reqDb, {
           kind,
+          scope,
           periodStart,
           periodEnd,
           body: text,
@@ -1078,6 +1189,7 @@ export function createHttpServer(opts: HttpServerOptions): {
         const basis = (body.basis as InsightBasis | undefined) ?? existing.basis;
         const written = writeInsight(reqDb, {
           kind: existing.kind,
+          scope: existing.scope,
           periodStart: existing.periodStart,
           periodEnd: existing.periodEnd,
           body: text,
@@ -1104,6 +1216,8 @@ export function createHttpServer(opts: HttpServerOptions): {
         const lang = body.lang === 'en' ? 'en' : body.lang === 'zh' ? 'zh' : undefined;
         const fromStr = typeof body.from === 'string' && body.from ? body.from : undefined;
         const toStr = typeof body.to === 'string' && body.to ? body.to : undefined;
+        const scope = parseScopeFilter(body.scope);
+        const scopeConfig = liveScopeConfig();
         const result = preparePluginRun(plugins, id, {
           from: fromStr,
           to: toStr,
@@ -1114,6 +1228,8 @@ export function createHttpServer(opts: HttpServerOptions): {
           focus: typeof body.focus === 'string' ? body.focus : undefined,
           lang,
           force: body.force === true,
+          scope,
+          scopeConfig,
           dbPath: opts.dbPath,
           db: reqDb,
           timezone: tz,
@@ -1156,6 +1272,8 @@ export function createHttpServer(opts: HttpServerOptions): {
         const fromMs = fromStr ? parseInstant(fromStr, tz) : undefined;
         const toMs = toStr ? parseInstant(toStr, tz) : undefined;
         const lang = body.lang === 'en' ? 'en' : body.lang === 'zh' ? 'zh' : undefined;
+        const scope = parseScopeFilter(body.scope);
+        const scopeConfig = resolvedScopeConfig(config);
         const job = jobs.start({
           plugins,
           pluginId: id,
@@ -1172,6 +1290,8 @@ export function createHttpServer(opts: HttpServerOptions): {
           focus: typeof body.focus === 'string' ? body.focus : undefined,
           lang,
           force: body.force === true,
+          scope,
+          scopeConfig,
           trigger: 'manual',
           mode,
           batchSize,
@@ -1195,11 +1315,17 @@ export function createHttpServer(opts: HttpServerOptions): {
       if (method === 'GET' && pathname === '/api/runners') {
         const config = loadServerConfig(opts.configPath);
         const totalRow = reqDb
-          .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main'`)
+          .prepare(`SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main' AND ignored = 0`)
           .get() as { n: number } | undefined;
         const classifiedRow = reqDb
-          .prepare(`SELECT COUNT(DISTINCT session_id) AS n FROM topic_links`)
+          .prepare(
+            `SELECT COUNT(DISTINCT l.session_id) AS n
+               FROM topic_links l JOIN sessions s ON s.id = l.session_id
+              WHERE s.kind = 'main' AND s.ignored = 0`,
+          )
           .get() as { n: number } | undefined;
+        const scopeConfig = liveScopeConfig();
+        const scopeResolver = createScopeResolver(reqDb, scopeConfig);
         sendJson(res, 200, {
           detected: jobs.detect(),
           config: resolvedRunnerConfig(config),
@@ -1209,6 +1335,8 @@ export function createHttpServer(opts: HttpServerOptions): {
           totalSessions: Number(totalRow?.n ?? 0),
           classifiedSessions: Number(classifiedRow?.n ?? 0),
           syncState,
+          scope: scopeConfig,
+          hasScopeConfig: scopeResolver.hasScopeConfig,
         });
         return;
       }
@@ -1401,11 +1529,11 @@ export function createHttpServer(opts: HttpServerOptions): {
         const logs: string[] = [];
         const startedAt = Date.now();
         const beforeMain =
-          (reqDb.prepare("SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main'").get() as { n: number } | undefined)
+          (reqDb.prepare("SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main' AND ignored = 0").get() as { n: number } | undefined)
             ?.n ?? 0;
         const allWell = await performSync(scope, hostFilter, (line) => logs.push(line));
         const afterMain =
-          (reqDb.prepare("SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main'").get() as { n: number } | undefined)
+          (reqDb.prepare("SELECT COUNT(*) AS n FROM sessions WHERE kind = 'main' AND ignored = 0").get() as { n: number } | undefined)
             ?.n ?? 0;
         const addedSessions = Math.max(0, afterMain - beforeMain);
         sendJson(res, 200, {
@@ -1553,6 +1681,73 @@ export function createHttpServer(opts: HttpServerOptions): {
           runner: resolvedRunnerConfig(saved),
           schedule: scheduler.status(),
         });
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/config/scope') {
+        const body = await readJsonBody(req);
+        const current = loadServerConfig(opts.configPath);
+        const curScope = resolvedScopeConfig(current);
+        let nextEnabled: boolean | undefined = curScope.enabled;
+        let nextDefault = curScope.defaultScope;
+        let nextRules: ScopeRule[] = [...curScope.rules];
+
+        if (body.enabled !== undefined) {
+          if (typeof body.enabled !== 'boolean') {
+            throw new InputError('enabled must be a boolean');
+          }
+          nextEnabled = body.enabled;
+          if (body.enabled === true && body.defaultScope === undefined && nextDefault === 'none') {
+            nextDefault = 'personal';
+          }
+        }
+        if (body.defaultScope !== undefined) {
+          if (body.defaultScope !== 'none' && body.defaultScope !== 'work' && body.defaultScope !== 'personal') {
+            throw new InputError(`defaultScope must be none, work, or personal`);
+          }
+          nextDefault = body.defaultScope;
+        }
+        if (Array.isArray(body.rules)) {
+          nextRules = body.rules as ScopeRule[];
+        } else if (body.rule && typeof body.rule === 'object') {
+          const incoming = body.rule as Record<string, unknown>;
+          const key = incoming.host !== undefined ? 'host' : incoming.repoUrl !== undefined ? 'repoUrl' : 'cwd';
+          const rawVal = incoming[key];
+          if (typeof rawVal !== 'string' || !rawVal.trim()) {
+            throw new InputError('rule must provide host, cwd, or repoUrl');
+          }
+          const targetVal = key === 'cwd' ? normalizePrivacyCwd(rawVal.trim()) : rawVal.trim();
+          const filtered = nextRules.filter((r) => {
+            if (key === 'host') return !('host' in r && r.host === targetVal);
+            if (key === 'repoUrl') return !('repoUrl' in r && r.repoUrl === targetVal);
+            return !('cwd' in r && normalizePrivacyCwd(r.cwd) === targetVal);
+          });
+          if (incoming.scope === 'default' || incoming.scope === 'none' || incoming.scope === null || incoming.scope === '') {
+            nextRules = filtered;
+          } else {
+            const sc = parseWorkScope(incoming.scope);
+            if (!sc) throw new InputError('rule.scope must be work, personal, or null');
+            nextRules = [
+              ...filtered,
+              (key === 'host'
+                ? { scope: sc, host: targetVal }
+                : key === 'repoUrl'
+                  ? { scope: sc, repoUrl: targetVal }
+                  : { scope: sc, cwd: targetVal }) as ScopeRule,
+            ];
+          }
+        }
+        const saved = saveConfig(opts.configPath, {
+          ...current,
+          scope: {
+            ...(nextEnabled !== undefined ? { enabled: nextEnabled } : {}),
+            defaultScope: nextDefault,
+            rules: nextRules,
+          },
+        });
+        const nextResolved = resolvedScopeConfig(saved);
+        const resolver = createScopeResolver(reqDb, nextResolved);
+        sendJson(res, 200, { config: saved, scope: nextResolved, hasScopeConfig: resolver.hasScopeConfig });
         return;
       }
 
