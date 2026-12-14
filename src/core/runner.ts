@@ -6,6 +6,7 @@ import {
   constants,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -244,6 +245,117 @@ function isExecutable(filePath: string, platform: NodeJS.Platform = process.plat
   }
 }
 
+function parseNodeVersionTuple(name: string): [number, number, number] | null {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(name);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)];
+}
+
+function listNvmNodeBins(home: string): string[] {
+  const nvmDir = join(home, '.nvm', 'versions', 'node');
+  try {
+    const entries = readdirSync(nvmDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort((a, b) => {
+        const va = parseNodeVersionTuple(a);
+        const vb = parseNodeVersionTuple(b);
+        if (va && vb) {
+          if (va[0] !== vb[0]) return vb[0] - va[0];
+          if (va[1] !== vb[1]) return vb[1] - va[1];
+          if (va[2] !== vb[2]) return vb[2] - va[2];
+        }
+        return b.localeCompare(a);
+      });
+    return entries.map((name) => join(nvmDir, name, 'bin'));
+  } catch {
+    return [];
+  }
+}
+
+export function expandWindowsEnvVars(raw: string, env: NodeJS.ProcessEnv = process.env): string {
+  const lowerMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === 'string') lowerMap.set(k.toLowerCase(), v);
+  }
+  return raw.replace(/%([^%]+)%/g, (match, name: string) => lowerMap.get(name.toLowerCase()) ?? match);
+}
+
+export function parseWindowsRegPathOutput(stdout: string, env: NodeJS.ProcessEnv = process.env): string {
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i.exec(line);
+    if (m?.[1]) {
+      return expandWindowsEnvVars(m[1].trim(), env);
+    }
+  }
+  return '';
+}
+
+export function mergeWindowsPaths(paths: string[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const chunk of paths) {
+    for (const part of chunk.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const key = trimmed.replace(/^"|"$/g, '').toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out.join(';');
+}
+
+function queryWindowsRegistryPathKey(regKey: string, env: NodeJS.ProcessEnv): string {
+  try {
+    const res = spawnSync('reg', ['query', regKey, '/v', 'Path'], {
+      encoding: 'utf8',
+      timeout: 1000,
+      windowsHide: true,
+    });
+    if (res.status !== 0 || !res.stdout) return '';
+    return parseWindowsRegPathOutput(res.stdout, env);
+  } catch {
+    return '';
+  }
+}
+
+function readWindowsRegistryPath(env: NodeJS.ProcessEnv = process.env): string {
+  if (process.platform !== 'win32') return '';
+  const hkcu = queryWindowsRegistryPathKey('HKCU\\Environment', env);
+  const hklm = queryWindowsRegistryPathKey(
+    'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+    env,
+  );
+  return mergeWindowsPaths([hkcu, hklm]);
+}
+
+export function envWithBinaryDir(
+  binaryPath: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const binDir = dirname(binaryPath);
+  if (!binDir || binDir === '.' || binDir === binaryPath) return baseEnv;
+  const sep = platform === 'win32' ? ';' : ':';
+  const pathKey =
+    platform === 'win32'
+      ? Object.keys(baseEnv).find((k) => k.toLowerCase() === 'path') ?? 'PATH'
+      : 'PATH';
+  const current = baseEnv[pathKey] ?? '';
+  const parts = current.split(sep).filter(Boolean);
+  const exists = parts.some((p) => {
+    const clean = p.replace(/^"|"$/g, '');
+    return platform === 'win32' ? clean.toLowerCase() === binDir.toLowerCase() : clean === binDir;
+  });
+  if (exists) return baseEnv;
+  return {
+    ...baseEnv,
+    [pathKey]: current ? `${binDir}${sep}${current}` : binDir,
+  };
+}
+
 export function findBinary(
   name: string,
   envPath = process.env.PATH ?? '',
@@ -252,17 +364,45 @@ export function findBinary(
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   const pathSep = platform === 'win32' ? ';' : ':';
+  const appData = env.APPDATA ?? join(home, 'AppData', 'Roaming');
+  const localAppData = env.LOCALAPPDATA ?? join(home, 'AppData', 'Local');
+  const programData = env.ProgramData ?? env.PROGRAMDATA ?? 'C:\\ProgramData';
   const extraDirs =
     platform === 'win32'
       ? [
           join(home, '.local', 'bin'),
-          join(env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'npm'),
+          join(appData, 'npm'),
+          join(localAppData, 'agy', 'bin'),
+          join(localAppData, 'Programs', 'Antigravity', 'bin'),
           join(home, '.gemini', 'antigravity', 'bin'),
-          join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs'),
+          join(home, 'scoop', 'shims'),
+          join(programData, 'chocolatey', 'bin'),
+          join(localAppData, 'pnpm'),
+          join(localAppData, 'Volta', 'bin'),
+          join(home, '.opencode', 'bin'),
+          join(home, '.bun', 'bin'),
+          join(home, '.cargo', 'bin'),
+          join(localAppData, 'Programs'),
         ]
       : [
           join(home, '.local', 'bin'),
+          join(home, '.local', 'bin', 'node', 'bin'),
+          join(home, '.opencode', 'bin'),
           join(home, '.npm-global', 'bin'),
+          join(home, '.volta', 'bin'),
+          join(home, '.bun', 'bin'),
+          join(home, '.cargo', 'bin'),
+          join(home, '.local', 'share', 'mise', 'shims'),
+          join(home, '.asdf', 'shims'),
+          ...(platform === 'darwin'
+            ? [
+                join(home, 'Library', 'pnpm'),
+                join(home, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin'),
+              ]
+            : []),
+          join(home, '.local', 'share', 'pnpm'),
+          join(home, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'),
+          ...listNvmNodeBins(home),
           ...(platform === 'darwin' ? ['/opt/homebrew/bin'] : []),
           '/usr/local/bin',
           '/usr/bin',
@@ -1131,6 +1271,7 @@ function cliSupportsFlag(binaryPath: string, helpArgs: string[], flag: string, f
       const target = resolveSpawnTarget(binaryPath, helpArgs);
       const res = spawnSync(target.cmd, target.args, {
         encoding: 'utf8',
+        env: envWithBinaryDir(binaryPath),
         timeout: 5000,
         shell: target.shell,
         windowsHide: true,
@@ -1179,6 +1320,7 @@ function ensureAgyIdidMcp(binaryPath: string, nodeBin: string, argsForMcp: strin
   const target = resolveSpawnTarget(binaryPath, ['mcp', 'add', 'idid', '--', nodeBin, ...argsForMcp]);
   const done = spawnSync(target.cmd, target.args, {
     encoding: 'utf8',
+    env: envWithBinaryDir(binaryPath),
     stdio: ['ignore', 'ignore', 'pipe'],
     shell: target.shell,
     windowsHide: true,
@@ -1593,7 +1735,13 @@ const SPEC_BY_ID = new Map<CliRunnerId, RunnerSpec>(RUNNER_SPECS.map((s) => [s.i
 
 export function detectCliRunners(opts: { envPath?: string; home?: string } = {}): DetectedRunner[] {
   const home = opts.home ?? homedir();
-  const envPath = opts.envPath ?? process.env.PATH ?? '';
+  let envPath = opts.envPath ?? process.env.PATH ?? '';
+  if (opts.envPath === undefined && process.platform === 'win32') {
+    const regPath = readWindowsRegistryPath(process.env);
+    if (regPath) {
+      envPath = envPath ? `${envPath};${regPath}` : regPath;
+    }
+  }
 
   return RUNNER_SPECS.map((spec): DetectedRunner => {
     const binPath = findAnyBinary(spec.binaries, envPath, home);
@@ -1822,7 +1970,7 @@ export class JobManager {
       execFile(
         target.cmd,
         target.args,
-        { env: process.env, timeout: 25_000, maxBuffer: 1024 * 1024, shell: target.shell, windowsHide: true },
+        { env: envWithBinaryDir(binaryPath), timeout: 25_000, maxBuffer: 1024 * 1024, shell: target.shell, windowsHide: true },
         (err, stdout) => {
           this.modelsInflight.delete(id);
           if (!err && stdout) {
@@ -2122,7 +2270,8 @@ export class JobManager {
       const resolvedSpawn = this.isMockSpawn
         ? { cmd: spawnSpec.cmd, args: spawnSpec.args, shell: false }
         : resolveSpawnTarget(spawnSpec.cmd, spawnSpec.args);
-      const childEnv = spawnSpec.env ? { ...process.env, ...spawnSpec.env } : process.env;
+      const baseChildEnv = spawnSpec.env ? { ...process.env, ...spawnSpec.env } : process.env;
+      const childEnv = envWithBinaryDir(runner.path!, baseChildEnv);
       const child = this.spawnFn(resolvedSpawn.cmd, resolvedSpawn.args, {
         cwd: spawnSpec.cwd,
         env: childEnv,

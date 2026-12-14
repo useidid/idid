@@ -25,7 +25,7 @@
 
 ---
 
-`idid` reads your AI coding sessions across machines and agents into a single local SQLite database. Out of the box, you get a clean Today timeline, Day/Week/Month calendar, repository breakdown, 12-week activity heatmap, full handoff context, and a built-in local MCP server. Connect your existing local CLI agent (`claude`, `codex`, or `agy`) to unlock incremental topic classification, a dedicated Reports view (daily/weekly/monthly/custom), and four structured review perspectives — with every conclusion linked straight back to the original transcript turns.
+`idid` reads your AI coding sessions across machines and agents into a single local SQLite database. Out of the box, you get a clean Today timeline, Day/Week/Month calendar, repository breakdown, 12-week activity heatmap, full handoff context, and a built-in local MCP server. Connect any of your local CLI agents (`claude`, `codex`, `agy`, `opencode`, `pi`, or `dsh`) to unlock incremental topic classification, a dedicated Reports view (daily/weekly/monthly/custom), and four structured review perspectives — with every conclusion linked straight back to the original transcript turns.
 
 ## Preview
 
@@ -66,7 +66,20 @@ idid
 
 > Want to preview with synthetic demo data first (`~/.idid/idid.db` untouched)? Run `idid demo`. To try once without installing globally, you can also run `npx useidid` or `npx useidid demo`.
 
-### 2. Run from Source
+### 2. Experimental Desktop App (Optional)
+
+The npm CLI (`npm install -g useidid`) remains the primary way to use `idid`. If you prefer a native window without installing Node separately, experimental desktop builds are available on **[GitHub Releases](https://github.com/useidid/idid/releases)**:
+
+- **macOS (Apple Silicon & Intel `.dmg`)**
+- **Windows (x64)**: portable `.zip` recommended (unzip anywhere and double-click `idid.exe`), plus an optional `setup.exe` installer
+
+The desktop app bundles Node.js 22, shares the exact same `~/.idid` data directory as the CLI, runs an incremental sync on launch, and stops cleanly with zero background processes when you close the window. See [desktop/README.md](desktop/README.md) for details.
+
+> **First-launch note (unnotarized builds)**:
+> - **macOS**: after dragging `idid.app` to Applications, run `xattr -cr /Applications/idid.app` once in Terminal (ad-hoc signed; no manual `codesign` needed).
+> - **Windows**: if SmartScreen prompts, click **More info → Run anyway**.
+
+### 3. Run from Source
 
 ```bash
 git clone https://github.com/useidid/idid.git
@@ -91,14 +104,16 @@ By default, `idid` stores `idid.db`, `config.json`, and remote SSH mirrors in `~
 
 ## Supported Agents
 
-| Agent | Status | Default Session Path | What's Indexed |
-| --- | --- | --- | --- |
-| **Claude Code** | **Supported** | `~/.claude/projects` | Main & subagent tree, fork deduplication, turns, tool calls, manual approvals, usage |
-| **Codex** | **Supported** | `~/.codex/sessions` (+ `state_5.sqlite`) | Main/subagent/system threads, turn boundaries, tool calls, repo URL, titles |
-| **Antigravity** | **Supported** | `~/.gemini/antigravity` | Conversations, subagent parent links, steps, tool calls, usage |
-| **OpenCode** | **Supported** | `~/.local/share/opencode` | SQLite & legacy JSON sessions, message turns, tool parts, tokens |
-| **DeepSeek Harness (DSH)** | **Supported** | `~/.dsh` / `~/.local/share/dsh` | JSONL (v1–v4 `.zstd`) sessions, human vs. tool turns, usage |
-| **Pi (`pi-coding-agent`)** | **Beta** | `~/.pi/agent/sessions` | Tree-structured JSONL sessions *(tested on Pi 0.73.1; complex session feedback welcome)* |
+All 6 agents work both as **session sources** and as **local CLI runners** for classification, reports, and review insights:
+
+| Agent | Status | CLI Runner | Default Session Path | What's Indexed |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | **Supported** | `claude` | `~/.claude/projects` | Main & subagent tree, fork deduplication, turns, tool calls, manual approvals, usage |
+| **Codex** | **Supported** | `codex` | `~/.codex/sessions` (+ `state_5.sqlite`) | Main/subagent/system threads, turn boundaries, tool calls, repo URL, titles |
+| **Antigravity** | **Supported** | `agy` | `~/.gemini/antigravity` | Conversations, subagent parent links, steps, tool calls, usage |
+| **OpenCode** | **Supported** | `opencode` | `~/.local/share/opencode` | SQLite & legacy JSON sessions, message turns, tool parts, tokens |
+| **DeepSeek Harness (DSH)** | **Supported** | `dsh` | `~/.dsh` / `~/.local/share/dsh` | JSONL (v1–v4 `.zstd`) sessions, human vs. tool turns, usage |
+| **Pi (`pi-coding-agent`)** | **Beta** | `pi` | `~/.pi/agent/sessions` | Tree-structured JSONL sessions *(tested on Pi 0.73.1; complex session feedback welcome)* |
 
 Want to add **Cursor**, **Windsurf**, **Cline**, or another agent? See the [6-step Agent Parser Guide in CONTRIBUTING.md](CONTRIBUTING.md#how-to-add-a-new-agent-parser).
 
@@ -180,9 +195,11 @@ idid install-skill
 node scripts/idid.mjs install-skill
 ```
 
-## Multi-Machine SSH & Privacy
+## Multi-Machine SSH, Scopes & Privacy
 
 - **Multi-Machine Sync Without Remote Daemons**: Open **Settings → Data Sources** to add remote Linux/macOS hosts over SSH (`user@host` or `~/.ssh/config` aliases), test connectivity in one click, and mirror session logs incrementally into your local machine.
+- **Work / Personal Separation (Optional)**: Off by default and toggled in **Settings**. Once enabled, the All / Work / Personal view switcher stays tucked in the Settings header bar so the main dashboard remains clean for screenshots, Focus Share Cards export without extra scope labels, and Reports & Insights are generated and stored independently per scope.
+- **Reversible Single-Session Ignore**: Mute one-off scratch or throwaway conversations from timelines, stats, and AI analysis without deleting anything — restore them anytime in Settings.
 - **100% Local & Private**: Everything lives in `~/.idid/idid.db` (`0700` directory permissions). The web server binds strictly to `127.0.0.1` by default, never phones home, and never uploads transcripts.
 - **Automatic Secret Redaction**: API keys, bearer tokens, PEM blocks, and database passwords are stripped before storage (`src/redact.ts`).
 - **Per-Project Privacy Rules**: Mark sensitive repositories or directories as `stats_only` (keep timing and counts, drop all text) or `ignore` (never index and purge existing entries).

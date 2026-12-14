@@ -19,6 +19,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const READY_PREFIX: &str = "IDID_READY_URL=";
 const STARTUP_TIMEOUT_SECS: u64 = 25;
+#[cfg(any(target_os = "macos", test))]
+const ENV_START_MARKER: &[u8] = b"__IDID_ENV_START__";
+#[cfg(any(target_os = "macos", test))]
+const ENV_END_MARKER: &[u8] = b"__IDID_ENV_END__";
 
 struct SidecarState {
     child: Arc<Mutex<Option<Child>>>,
@@ -195,41 +199,222 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf),
     )
 }
 
-fn build_runtime_path() -> String {
+#[cfg(any(target_os = "macos", test))]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_forward_shell_env_key(key: &str) -> bool {
+    if key.is_empty() || key == "PATH" {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "SSL_CERT_FILE" | "NODE_EXTRA_CA_CERTS"
+    ) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "CLAUDE_",
+        "ANTHROPIC_",
+        "OPENAI_",
+        "CODEX_",
+        "DEEPSEEK_",
+        "OPENCODE_",
+        "PI_",
+        "ANTIGRAVITY_",
+        "GEMINI_",
+        "GOOGLE_",
+        "XDG_",
+    ];
+    if PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &["_API_KEY", "_BASE_URL", "_HOST"];
+    SUFFIXES.iter().any(|s| upper.ends_with(s))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_marked_shell_env(raw: &[u8]) -> Option<(Option<String>, Vec<(String, String)>)> {
+    let start = find_subslice(raw, ENV_START_MARKER)? + ENV_START_MARKER.len();
+    let rest = &raw[start..];
+    let end = find_subslice(rest, ENV_END_MARKER)?;
+    let body = &rest[..end];
+
+    let mut shell_path: Option<String> = None;
+    let mut forwarded: Vec<(String, String)> = Vec::new();
+    for entry in body.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(entry);
+        let Some((key, val)) = text.split_once('=') else {
+            continue;
+        };
+        if key == "PATH" {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                shell_path = Some(trimmed.to_string());
+            }
+        } else if should_forward_shell_env_key(key) && !val.is_empty() {
+            forwarded.push((key.to_string(), val.to_string()));
+        }
+    }
+    Some((shell_path, forwarded))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_shell_env() -> (Option<String>, Vec<(String, String)>) {
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/zsh".to_string());
+    // Use interactive login shell (`-i -l -c`) so macOS zsh sources `~/.zshrc` (nvm/fnm/proxy/API keys).
+    let script = "printf '__IDID_ENV_START__'; env -0; printf '__IDID_ENV_END__'";
+    let Ok(mut child) = Command::new(&shell)
+        .args(["-i", "-l", "-c", script])
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return (None, Vec::new());
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, Vec::new());
+    };
+    let reader_handle = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut handle = stdout.take(256 * 1024);
+        let _ = handle.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    let output = reader_handle.join().unwrap_or_default();
+    if !exited_ok {
+        return (None, Vec::new());
+    }
+    extract_marked_shell_env(&output).unwrap_or((None, Vec::new()))
+}
+
+fn build_runtime_path(shell_path: Option<&str>) -> String {
+    let _ = shell_path;
     let sep = if cfg!(windows) { ";" } else { ":" };
     let mut dirs: Vec<String> = Vec::new();
+    let mut push_dir = |candidate: String| {
+        if candidate.is_empty() {
+            return;
+        }
+        let exists = if cfg!(windows) {
+            dirs.iter().any(|d| d.eq_ignore_ascii_case(&candidate))
+        } else {
+            dirs.iter().any(|d| d == &candidate)
+        };
+        if !exists {
+            dirs.push(candidate);
+        }
+    };
 
     if let Some(existing) = env::var_os("PATH") {
         for part in env::split_paths(&existing) {
             if let Some(s) = part.to_str() {
-                if !s.is_empty() && !dirs.iter().any(|d| d == s) {
-                    dirs.push(s.to_string());
-                }
+                push_dir(s.to_string());
             }
         }
     }
 
-    // Finder-launched macOS .app bundles inherit a minimal PATH (/usr/bin:/bin); add common CLI install dirs
-    // so local AI agents (claude, codex, agy, opencode, pi, dsh), git, and ssh are discoverable.
+    // Finder-launched macOS .app bundles inherit a minimal PATH (/usr/bin:/bin); merge the user's
+    // interactive login shell PATH and append common CLI / Node version manager directories.
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-            let home_extras = [
-                format!("{home}/.local/bin"),
-                format!("{home}/.npm-global/bin"),
-                format!("{home}/.cargo/bin"),
-                format!("{home}/.bun/bin"),
-            ];
-            for dir in home_extras {
-                if !dirs.iter().any(|d| d == &dir) {
-                    dirs.push(dir);
+        if let Some(sp) = shell_path {
+            for part in env::split_paths(sp) {
+                if let Some(s) = part.to_str() {
+                    push_dir(s.to_string());
                 }
             }
         }
-        for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-            if !dirs.iter().any(|d| d == sys_dir) {
-                dirs.push(sys_dir.to_string());
+        if let Some(home) = env::var_os("HOME").and_then(|h| h.into_string().ok()) {
+            let home_extras = [
+                format!("{home}/.local/bin"),
+                format!("{home}/.local/bin/node/bin"),
+                format!("{home}/.opencode/bin"),
+                format!("{home}/.npm-global/bin"),
+                format!("{home}/.volta/bin"),
+                format!("{home}/.bun/bin"),
+                format!("{home}/.cargo/bin"),
+                format!("{home}/.local/share/mise/shims"),
+                format!("{home}/.asdf/shims"),
+                format!("{home}/Library/pnpm"),
+                format!("{home}/.local/share/pnpm"),
+                format!("{home}/Library/Application Support/fnm/aliases/default/bin"),
+                format!("{home}/.local/share/fnm/aliases/default/bin"),
+            ];
+            for dir in home_extras {
+                push_dir(dir);
             }
+        }
+        for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            push_dir(sys_dir.to_string());
+        }
+    }
+
+    // Windows processes launched from an older desktop/shell session may not yet see newly installed
+    // HKCU/HKLM PATH entries; append common user/system CLI install directories as fallbacks.
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA").and_then(|v| v.into_string().ok()) {
+            push_dir(format!(r"{local_app_data}\agy\bin"));
+            push_dir(format!(r"{local_app_data}\Programs\Antigravity\bin"));
+            push_dir(format!(r"{local_app_data}\pnpm"));
+            push_dir(format!(r"{local_app_data}\Volta\bin"));
+            push_dir(format!(r"{local_app_data}\Programs"));
+        }
+        if let Some(app_data) = env::var_os("APPDATA").and_then(|v| v.into_string().ok()) {
+            push_dir(format!(r"{app_data}\npm"));
+        }
+        let program_data = env::var_os("ProgramData")
+            .or_else(|| env::var_os("PROGRAMDATA"))
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_else(|| r"C:\ProgramData".to_string());
+        push_dir(format!(r"{program_data}\chocolatey\bin"));
+        if let Some(profile) = env::var_os("USERPROFILE").and_then(|v| v.into_string().ok()) {
+            push_dir(format!(r"{profile}\scoop\shims"));
+            push_dir(format!(r"{profile}\.local\bin"));
+            push_dir(format!(r"{profile}\.gemini\antigravity\bin"));
+            push_dir(format!(r"{profile}\.opencode\bin"));
+            push_dir(format!(r"{profile}\.bun\bin"));
+            push_dir(format!(r"{profile}\.cargo\bin"));
         }
     }
 
@@ -246,6 +431,11 @@ fn report_startup_error(app: &AppHandle, message: &str) {
 fn launch_sidecar(app: &AppHandle, state: &SidecarState) -> Result<(), String> {
     let (node_bin, cli_js, app_cwd) = resolve_runtime_paths(app)?;
 
+    #[cfg(target_os = "macos")]
+    let (shell_path, forwarded_env) = probe_macos_shell_env();
+    #[cfg(not(target_os = "macos"))]
+    let (shell_path, forwarded_env): (Option<String>, Vec<(String, String)>) = (None, Vec::new());
+
     let mut cmd = Command::new(&node_bin);
     cmd.args([
         cli_js.to_string_lossy().as_ref(),
@@ -256,12 +446,19 @@ fn launch_sidecar(app: &AppHandle, state: &SidecarState) -> Result<(), String> {
         "127.0.0.1",
         "--no-open",
     ])
-    .current_dir(&app_cwd)
-    .env("IDID_DESKTOP", "1")
-    .env("PATH", build_runtime_path())
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .current_dir(&app_cwd);
+
+    for (key, val) in forwarded_env {
+        if env::var_os(&key).is_none() {
+            cmd.env(key, val);
+        }
+    }
+
+    cmd.env("IDID_DESKTOP", "1")
+        .env("PATH", build_runtime_path(shell_path.as_deref()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -388,8 +585,50 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_windows_path;
+    use super::{clean_windows_path, extract_marked_shell_env};
     use std::path::PathBuf;
+
+    #[test]
+    fn extract_marked_shell_env_parses_nul_env_and_filters_keys() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"motd noise\n__IDID_ENV_START__");
+        for entry in [
+            "PATH=/opt/homebrew/bin:/Users/alice/.nvm/versions/node/v22.24.0/bin",
+            "HTTP_PROXY=http://127.0.0.1:7890",
+            "https_proxy=http://127.0.0.1:7890",
+            "NO_PROXY=localhost,127.0.0.1",
+            "OPENAI_API_KEY=demo-key",
+            "CUSTOM_BASE_URL=https://api.example.com/v1",
+            "CLAUDE_CONFIG_DIR=/Users/alice/.claude",
+            "XDG_CONFIG_HOME=/Users/alice/.config",
+            "PS1=%n@%m %1~ %#",
+            "SHLVL=2",
+        ] {
+            raw.extend_from_slice(entry.as_bytes());
+            raw.push(0);
+        }
+        raw.extend_from_slice(b"__IDID_ENV_END__\nbye\n");
+
+        let (path, forwarded) = extract_marked_shell_env(&raw).expect("markers should match");
+        assert_eq!(
+            path.as_deref(),
+            Some("/opt/homebrew/bin:/Users/alice/.nvm/versions/node/v22.24.0/bin"),
+        );
+        let keys: Vec<&str> = forwarded.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "HTTP_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "OPENAI_API_KEY",
+                "CUSTOM_BASE_URL",
+                "CLAUDE_CONFIG_DIR",
+                "XDG_CONFIG_HOME",
+            ],
+        );
+        assert!(extract_marked_shell_env(b"no markers here").is_none());
+    }
 
     #[test]
     fn clean_windows_path_strips_drive_verbatim_prefix() {

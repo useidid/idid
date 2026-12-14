@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isAbsoluteAnyPath, normalizePrivacyCwd, parseConfig, resolveDefaultAgentRoot } from '../src/config.ts';
-import { findBinary, resolveSpawnTarget } from '../src/core/runner.ts';
+import {
+  envWithBinaryDir,
+  findBinary,
+  mergeWindowsPaths,
+  parseWindowsRegPathOutput,
+  resolveSpawnTarget,
+} from '../src/core/runner.ts';
 import { privacyLevel } from '../src/privacy.ts';
 import { fileUriToPath } from '../src/sync/antigravity.ts';
 import { sshTarRemoteCommand } from '../src/sync/remote.ts';
@@ -89,6 +95,93 @@ test('Windows findBinary uses ; PATH delimiter, prefers .exe/.cmd, and resolves 
   const batTarget = resolveSpawnTarget(customBat, ['--help'], 'win32');
   assert.equal(batTarget.shell, true);
   assert.equal(batTarget.cmd, customBat);
+});
+
+test('Windows findBinary discovers agy, scoop, Volta, and registry PATH binaries when PATH is empty', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-win-default-dirs-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const fakeHome = join(dir, 'home');
+  const localAppData = join(dir, 'LocalAppData');
+  const agyBinDir = join(localAppData, 'agy', 'bin');
+  const scoopShimsDir = join(fakeHome, 'scoop', 'shims');
+  const voltaBinDir = join(localAppData, 'Volta', 'bin');
+  mkdirSync(agyBinDir, { recursive: true });
+  mkdirSync(scoopShimsDir, { recursive: true });
+  mkdirSync(voltaBinDir, { recursive: true });
+
+  const agyExe = join(agyBinDir, 'agy.exe');
+  const opencodeCmd = join(scoopShimsDir, 'opencode.cmd');
+  const piCmd = join(voltaBinDir, 'pi.cmd');
+  writeFileSync(agyExe, 'MZ');
+  writeFileSync(opencodeCmd, '@ECHO off\r\n');
+  writeFileSync(piCmd, '@ECHO off\r\n');
+
+  assert.equal(findBinary('agy', '', fakeHome, 'win32', { LOCALAPPDATA: localAppData }), agyExe);
+  assert.equal(findBinary('opencode', '', fakeHome, 'win32', { LOCALAPPDATA: localAppData }), opencodeCmd);
+  assert.equal(findBinary('pi', '', fakeHome, 'win32', { LOCALAPPDATA: localAppData }), piCmd);
+
+  // Registry HKCU + HKLM Path parsing, %VAR% expansion, and deduplicated merging
+  const hkcuStdout = [
+    '',
+    'HKEY_CURRENT_USER\\Environment',
+    '    Path    REG_EXPAND_SZ    %LOCALAPPDATA%\\agy\\bin;%USERPROFILE%\\scoop\\shims',
+    '',
+  ].join('\r\n');
+  const hklmStdout = [
+    '',
+    'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+    '    Path    REG_EXPAND_SZ    %ProgramData%\\chocolatey\\bin;%LOCALAPPDATA%\\agy\\bin',
+    '',
+  ].join('\r\n');
+  const fakeEnv = {
+    LOCALAPPDATA: localAppData,
+    USERPROFILE: fakeHome,
+    ProgramData: 'C:\\ProgramData',
+  };
+  const parsedHkcu = parseWindowsRegPathOutput(hkcuStdout, fakeEnv);
+  const parsedHklm = parseWindowsRegPathOutput(hklmStdout, fakeEnv);
+  assert.equal(parsedHkcu, `${localAppData}\\agy\\bin;${fakeHome}\\scoop\\shims`);
+  assert.equal(
+    mergeWindowsPaths([parsedHkcu, parsedHklm]),
+    `${localAppData}\\agy\\bin;${fakeHome}\\scoop\\shims;C:\\ProgramData\\chocolatey\\bin`,
+  );
+
+  // Child env PATH prepending preserves Windows case-insensitive `Path` key
+  const updatedWinEnv = envWithBinaryDir(agyExe, { Path: 'C:\\Windows\\System32' }, 'win32');
+  assert.equal(updatedWinEnv.Path, `${agyBinDir};C:\\Windows\\System32`);
+  assert.equal(updatedWinEnv.PATH, undefined);
+});
+
+test('macOS findBinary discovers ~/.opencode/bin, newest nvm bin, and ~/Library/pnpm when PATH is empty', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-macos-default-dirs-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const fakeHome = join(dir, 'home');
+  const opencodeDir = join(fakeHome, '.opencode', 'bin');
+  const nvmOldDir = join(fakeHome, '.nvm', 'versions', 'node', 'v20.18.0', 'bin');
+  const nvmNewDir = join(fakeHome, '.nvm', 'versions', 'node', 'v22.24.0', 'bin');
+  const pnpmDir = join(fakeHome, 'Library', 'pnpm');
+  mkdirSync(opencodeDir, { recursive: true });
+  mkdirSync(nvmOldDir, { recursive: true });
+  mkdirSync(nvmNewDir, { recursive: true });
+  mkdirSync(pnpmDir, { recursive: true });
+
+  const opencodeBin = join(opencodeDir, 'opencode');
+  const codexOld = join(nvmOldDir, 'codex');
+  const codexNew = join(nvmNewDir, 'codex');
+  const piBin = join(pnpmDir, 'pi');
+  for (const bin of [opencodeBin, codexOld, codexNew, piBin]) {
+    writeFileSync(bin, '#!/bin/sh\nexit 0\n');
+    chmodSync(bin, 0o755);
+  }
+
+  assert.equal(findBinary('opencode', '', fakeHome, 'darwin', {}), opencodeBin);
+  assert.equal(findBinary('codex', '', fakeHome, 'darwin', {}), codexNew);
+  assert.equal(findBinary('pi', '', fakeHome, 'darwin', {}), piBin);
+
+  const updatedPosixEnv = envWithBinaryDir(opencodeBin, { PATH: '/usr/bin:/bin' }, 'darwin');
+  assert.equal(updatedPosixEnv.PATH, `${opencodeDir}:/usr/bin:/bin`);
 });
 
 test('resolveDefaultAgentRoot checks Windows LOCALAPPDATA / APPDATA fallbacks for opencode and dsh', (t) => {

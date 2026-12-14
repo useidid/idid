@@ -25,7 +25,7 @@
 
 ---
 
-`idid` 把你分散在多台机器、多个 AI 编程助手里的历史会话，100% 在本地汇总进一个 SQLite 数据库。装好就能直接看今天做了什么、日/周/月日历、按仓库分布、12 周热力图、完整交接上下文，还能直接当本地 MCP Server 给你的 AI 用。接入本机已有的 CLI 助手（`claude`、`codex`、`agy`）后，还能一键「归类新对话」、「整理全部事情」，在独立的「报告」空间生成并回看日报/周报/月报或自定义区间报告，以及 4 个视角的深度复盘——每条结论都带可点击的原文链接，直接跳回当时原话。
+`idid` 把你分散在多台机器、多个 AI 编程助手里的历史会话，100% 在本地汇总进一个 SQLite 数据库。装好就能直接看今天做了什么、日/周/月日历、按仓库分布、12 周热力图、完整交接上下文，还能直接当本地 MCP Server 给你的 AI 用。接入本机已有的 CLI 助手（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh`）后，还能一键「归类新对话」、「整理全部事情」，在独立的「报告」空间生成并回看日报/周报/月报或自定义区间报告，以及 4 个视角的深度复盘——每条结论都带可点击的原文链接，直接跳回当时原话。
 
 ## 界面预览
 
@@ -66,7 +66,20 @@ idid
 
 > 想先用合成演示数据预览界面（完全不碰 `~/.idid/idid.db`）？运行 `idid demo`。如果只是临时试玩不想全局安装，也可以直接用 `npx useidid` 或 `npx useidid demo`。
 
-### 2. 从源码运行
+### 2. 实验性桌面端（可选）
+
+`npm install -g useidid` 仍然是主要使用方式。如果你想免配置直接用原生窗口，也可以到 **[GitHub Releases](https://github.com/useidid/idid/releases)** 下载实验性桌面端：
+
+- **macOS**：Apple Silicon 与 Intel 安装包（`.dmg`）
+- **Windows**：推荐绿色免安装便携版 `.zip`（解压后直接双击 `idid.exe` 运行），同时提供可选 `setup.exe` 安装版
+
+桌面端内置精简 Node 22，打开即用、关窗即停（零后台驻留），与 CLI 共用 `~/.idid` 数据目录。更多细节见 [desktop/README.md](desktop/README.md)。
+
+> **未公证/未签名安装包首次放行提示**：
+> - **macOS**：拖入「应用程序」后在终端运行一次 `xattr -cr /Applications/idid.app`（已做 ad-hoc 整包签名，无需再手动 `codesign`）。
+> - **Windows**：如 SmartScreen 拦截，点击「更多信息 → 仍要运行」。
+
+### 3. 从源码运行
 
 ```bash
 git clone https://github.com/useidid/idid.git
@@ -91,14 +104,16 @@ npm start      # 在自己的本机对话上启动
 
 ## 支持的 Agent
 
-| Agent | 状态 | 默认会话路径 | 采集内容 |
-| --- | --- | --- | --- |
-| **Claude Code** | **支持** | `~/.claude/projects` | 主/子代理树、分叉去重、回合、工具调用、人工批准与用量 |
-| **Codex** | **支持** | `~/.codex/sessions`（+ `state_5.sqlite`） | 主/子/系统线程、回合边界、工具调用、仓库地址与标题 |
-| **Antigravity** | **支持** | `~/.gemini/antigravity` | 会话记录、子代理父子链、步骤、工具调用与用量 |
-| **OpenCode** | **支持** | `~/.local/share/opencode` | SQLite 与旧版 JSON 会话、回合、工具与 Token |
-| **DeepSeek Harness (DSH)** | **支持** | `~/.dsh` / `~/.local/share/dsh` | JSONL（含 v4 `.zstd`）会话、用户与工具回合、用量 |
-| **Pi (`pi-coding-agent`)** | **实验性（Beta）** | `~/.pi/agent/sessions` | 树状 JSONL 会话 *（已实测 Pi 0.73.1，欢迎复杂会话反馈）* |
+以下 6 个 Agent 同时支持作为**会话采集源**与**本地 CLI 执行器**（用于自动归类、报告与复盘洞察）：
+
+| Agent | 状态 | CLI 执行器 | 默认会话路径 | 采集内容 |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | **支持** | `claude` | `~/.claude/projects` | 主/子代理树、分叉去重、回合、工具调用、人工批准与用量 |
+| **Codex** | **支持** | `codex` | `~/.codex/sessions`（+ `state_5.sqlite`） | 主/子/系统线程、回合边界、工具调用、仓库地址与标题 |
+| **Antigravity** | **支持** | `agy` | `~/.gemini/antigravity` | 会话记录、子代理父子链、步骤、工具调用与用量 |
+| **OpenCode** | **支持** | `opencode` | `~/.local/share/opencode` | SQLite 与旧版 JSON 会话、回合、工具与 Token |
+| **DeepSeek Harness (DSH)** | **支持** | `dsh` | `~/.dsh` / `~/.local/share/dsh` | JSONL（含 v4 `.zstd`）会话、用户与工具回合、用量 |
+| **Pi (`pi-coding-agent`)** | **实验性（Beta）** | `pi` | `~/.pi/agent/sessions` | 树状 JSONL 会话 *（已实测 Pi 0.73.1，欢迎复杂会话反馈）* |
 
 想接入 **Cursor**、**Windsurf**、**Cline** 或其他工具？参照 [CONTRIBUTING.md 中的 6 步接入指南](CONTRIBUTING.md#how-to-add-a-new-agent-parser) 即可扩展。
 
@@ -180,9 +195,11 @@ idid install-skill
 node scripts/idid.mjs install-skill
 ```
 
-## 多机 SSH 与隐私承诺
+## 多机 SSH、视图范围与隐私承诺
 
 - **免远端常驻服务的多机采集**：在网页 **设置 → 数据源** 里可直接添加、测试并管理远程 SSH 主机（支持 `user@host` 或 `~/.ssh/config` 别名），增量拉取远端会话到本地汇总，不需要在远端常驻任何进程。
+- **工作 / 个人区分（可选）**：默认关闭，在设置里一键开启。开启后，全部/工作/个人视图切换收在设置顶栏里，主界面保持干净方便截图，专注画像卡不带多余范围小字，周报与洞察也会按所选范围独立生成和存储。
+- **单条临时对话可逆忽略**：随手试跑或废会话可在列表里单条忽略，不再进入统计、时间线和 AI 上下文，需要时随时在设置里恢复。
 - **100% 本地运行**：所有数据只保存在 `~/.idid/idid.db`（目录权限 `0700`），Web 服务默认仅监听 `127.0.0.1`，零遥测、零云端上传。
 - **入库前自动密钥脱敏**：API Key、Bearer Token、PEM 私钥和带密码的连接串在落库前自动脱敏（`src/redact.ts`）。
 - **项目级隐私档位**：可按仓库或路径设置「只留统计（不存正文）」或「忽略采集（不入库并清理历史）」。
