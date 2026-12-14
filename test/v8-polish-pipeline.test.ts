@@ -137,7 +137,7 @@ test('canonicalRepo normalizes all worktree layouts and merges cross-machine rep
   execFileSync('git', ['-C', mainRepo, 'add', '.']);
   execFileSync('git', ['-C', mainRepo, 'commit', '-q', '-m', 'init']);
   execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-q', '-b', 'feat-1', wtRepo]);
-  assert.equal(realpathSync(repoUrlOf(wtRepo)!), realpathSync(mainRepo));
+  assert.equal(realpathSync.native(repoUrlOf(wtRepo)!), realpathSync.native(mainRepo));
 
   // Verify stats, dashboardOverview(groupBy='repo'), and calendarView merge existing DB rows immediately
   const db = openDatabase(':memory:');
