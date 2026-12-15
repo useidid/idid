@@ -630,6 +630,8 @@ export interface IgnoredSessionItem {
 export interface SourcesResponse {
   configPath: string;
   repoDir?: string;
+  version?: string;
+  updateCheck?: boolean;
   config: {
     hosts: { name: string; ssh: string | null; agents: Agent[]; roots: Record<string, string>; enabled?: boolean }[] | null;
     privacy: ({ level: 'ignore' | 'stats_only'; cwd: string } | { level: 'ignore' | 'stats_only'; repoUrl: string })[];
@@ -658,6 +660,35 @@ export interface SourcesResponse {
   runner: RunnerConfig;
   detectedRunners: DetectedRunner[];
   schedule: SchedulerStatus;
+}
+
+export type UpdateInstallKind = 'macos-app' | 'windows-portable' | 'windows-nsis' | 'cli';
+export type UpdateStage = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'applying' | 'error';
+
+export interface UpdateProgressState {
+  stage: UpdateStage;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  error: string | null;
+}
+
+export interface UpdateStatusResponse {
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  isDesktop: boolean;
+  installKind: UpdateInstallKind;
+  canAutoApply: boolean;
+  blockedReason: { zh: string; en: string } | null;
+  asset: { name: string; url: string; size: number; sha256: string } | null;
+  updateCheckEnabled: boolean;
+  checkedAt: number | null;
+  checkError: string | null;
+  demoMode?: boolean;
+  progress: UpdateProgressState;
 }
 
 function currentUiLang(): 'zh' | 'en' {
@@ -991,12 +1022,13 @@ export const api = {
   updateSettings: (body: {
     runner?: Partial<RunnerConfig>;
     schedule?: Partial<ScheduleConfig>;
+    updateCheck?: boolean;
     hostToggle?: { name: string; enabled: boolean };
     hostAgentToggle?: { host: string; agent: Agent; enabled: boolean };
     hostUpsert?: { name: string; ssh: string; agents: Agent[]; enabled?: boolean };
     hostDelete?: string;
   }) =>
-    request<{ runner: RunnerConfig; schedule: SchedulerStatus }>('/api/config/settings', {
+    request<{ runner: RunnerConfig; schedule: SchedulerStatus; updateCheck?: boolean }>('/api/config/settings', {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
@@ -1045,9 +1077,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text }),
     }),
+  updateStatus: (force = false) =>
+    request<UpdateStatusResponse>(`/api/update/status${force ? '?force=1' : ''}`),
+  updateApply: () =>
+    request<UpdateStatusResponse>('/api/update/apply', { method: 'POST', body: '{}' }),
+  updateCancel: () =>
+    request<UpdateStatusResponse>('/api/update/cancel', { method: 'POST', body: '{}' }),
 };
 
 /* ================= SHARED FORMATTERS ================= */
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${Math.round(bytes)} B`;
+}
 
 export function formatDuration(ms: number): string {
   if (!ms || ms < 30_000) return ms >= 1000 ? `${Math.round(ms / 1000)}s` : '0m';

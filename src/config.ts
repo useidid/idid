@@ -183,6 +183,12 @@ export interface Config {
   scope?: ScopeConfig;
   runner?: RunnerConfig;
   schedule?: ScheduleConfig;
+  /** Whether to check for newer releases in the background (defaults to true). */
+  updateCheck?: boolean;
+}
+
+export function resolvedUpdateCheck(config: Config): boolean {
+  return config.updateCheck !== false;
 }
 
 export function resolvedScopeConfig(config: Config): ScopeConfig {
@@ -362,7 +368,7 @@ function scopeConfig(value: unknown, at: string): ScopeConfig {
 }
 
 export function parseConfig(value: unknown): Config {
-  const given = object(value, 'config', ['hosts', 'privacy', 'scope', 'runner', 'schedule']);
+  const given = object(value, 'config', ['hosts', 'privacy', 'scope', 'runner', 'schedule', 'updateCheck']);
   const hosts =
     given.hosts === undefined ? null : list(given.hosts, 'config.hosts').map((each, i) => host(each, `config.hosts[${i}]`));
   const names = hosts?.map((each) => each.name) ?? [];
@@ -375,6 +381,7 @@ export function parseConfig(value: unknown): Config {
   if (given.scope !== undefined) parsed.scope = scopeConfig(given.scope, 'config.scope');
   if (given.runner !== undefined) parsed.runner = runnerConfig(given.runner, 'config.runner');
   if (given.schedule !== undefined) parsed.schedule = scheduleConfig(given.schedule, 'config.schedule');
+  if (given.updateCheck !== undefined) parsed.updateCheck = bool(given.updateCheck, 'config.updateCheck');
   return parsed;
 }
 
@@ -418,6 +425,7 @@ export function saveConfig(path: string | undefined, config: Config): Config {
   }
   if (config.runner !== undefined) raw.runner = config.runner;
   if (config.schedule !== undefined) raw.schedule = config.schedule;
+  if (config.updateCheck !== undefined) raw.updateCheck = config.updateCheck;
   const validated = parseConfig(raw);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });

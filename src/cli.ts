@@ -11,6 +11,7 @@ import { openBrowserUrl, shouldAutoOpenBrowser } from './browser.ts';
 import { hostsToSync, ididHome, isEphemeralNpxPath, loadConfig, resolveCliEntry, resolvedScheduleConfig } from './config.ts';
 import { installSkills } from './core/plugins.ts';
 import { stats } from './core/stats.ts';
+import { cleanupPendingUpdateArtifacts, EXIT_FOR_UPDATE_MARKER } from './core/updater.ts';
 import { seedDemoDatabase } from './demo.ts';
 import { InputError } from './errors.ts';
 import { createMcpServer, serveStdio } from './mcp.ts';
@@ -334,13 +335,50 @@ const commands: Record<string, () => void | Promise<void>> = {
     const viaLauncher = process.env.IDID_LAUNCHER === '1';
     const isDesktop = process.env.IDID_DESKTOP === '1';
 
+    // Non-blocking startup cleanup of any temporary update artifacts / sibling backups left by a completed update.
+    setImmediate(() => {
+      cleanupPendingUpdateArtifacts(dirname(dbPath));
+    });
+
+    let shutdownForUpdate = () => {
+      if (isDesktop) process.stdout.write(`${EXIT_FOR_UPDATE_MARKER}\n`);
+    };
+
     const { server, scheduler, startInitialLocalSync } = createHttpServer({
       db,
       dbPath,
       configPath,
       timezone: values.tz,
       enableScheduler: true,
+      onExitForUpdate: () => shutdownForUpdate(),
     });
+    shutdownForUpdate = () => {
+      scheduler.stop();
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        try {
+          db.close();
+        } catch {
+          // already closed
+        }
+        if (isDesktop) {
+          process.stdout.write(`${EXIT_FOR_UPDATE_MARKER}\n`, () => {
+            setTimeout(() => process.exit(0), 1200).unref();
+          });
+        } else {
+          process.exit(0);
+        }
+      };
+      const safetyTimer = setTimeout(finish, 1000);
+      safetyTimer.unref();
+      server.close(() => {
+        clearTimeout(safetyTimer);
+        finish();
+      });
+      server.closeAllConnections?.();
+    };
     const bound = await listenWithPortHandling(server, {
       bind,
       port,

@@ -13,6 +13,7 @@ import type {
   SyncTaskState,
   Topic,
   TopicTreeNode,
+  UpdateStatusResponse,
 } from './api.ts';
 import { AboutMePage } from './components/AboutMePage.tsx';
 import { CommandSearch } from './components/CommandSearch.tsx';
@@ -32,6 +33,7 @@ import { Sidebar } from './components/Sidebar.tsx';
 import type { SpaceRoute } from './components/Sidebar.tsx';
 import { TodayPage } from './components/TodayPage.tsx';
 import { TopicDetailPage } from './components/TopicDetailPage.tsx';
+import { UpdateModal } from './components/UpdateModal.tsx';
 import { useI18n } from './i18n.ts';
 import { IS_STATIC_DEMO, currentBrowserUrl, formatBrowserUrl, readLocationState } from './router.ts';
 import type { UrlState } from './router.ts';
@@ -121,6 +123,9 @@ export function App() {
       : null,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
+  const updateCheckedRef = useRef(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [shareState, setShareState] = useState<{
     open: boolean;
@@ -329,6 +334,15 @@ export function App() {
       setPlugins(plugRes.plugins);
       setUnclassifiedCount(unclassRes.total);
       setDemoMode(Boolean(runnersRes.demoMode));
+      if (!runnersRes.demoMode && !updateCheckedRef.current) {
+        updateCheckedRef.current = true;
+        api
+          .updateStatus(false)
+          .then((st) => setUpdateStatus(st))
+          .catch(() => {
+            // silent failure when offline
+          });
+      }
       const scopeEnabled = Boolean(runnersRes.hasScopeConfig);
       setHasScopeConfig(scopeEnabled);
       if (!scopeEnabled && workScope !== 'all') {
@@ -514,6 +528,7 @@ export function App() {
         setSearchOpen(false);
         setPendingRun(null);
         setSettingsOpen(false);
+        setUpdateModalOpen((prev) => (prev && updateStatus?.progress.stage === 'applying' ? true : false));
         setShareState((s) => ({ ...s, open: false }));
         setSideDrawerOpen(false);
         closeDrawer();
@@ -521,7 +536,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [closeDrawer]);
+  }, [closeDrawer, updateStatus?.progress.stage]);
 
   const handleCreateTopic = async (name: string, parentId: string | null) => {
     if (guardDemoWrite()) return;
@@ -741,6 +756,7 @@ export function App() {
     unclassifiedCount,
     theme,
     demoMode,
+    updateStatus,
     onGo: (next: SpaceRoute) => {
       navigate({
         route: next,
@@ -754,6 +770,7 @@ export function App() {
     },
     onOpenSearch: () => setSearchOpen(true),
     onOpenSettings: () => setSettingsOpen(true),
+    onOpenUpdate: () => setUpdateModalOpen(true),
     onToggleTheme: toggleTheme,
     onCreateTopic: handleCreateTopic,
     onDemoWriteBlocked: () => showToast(demoReadOnlyMsg()),
@@ -1017,6 +1034,9 @@ export function App() {
         refreshKey={refreshKey}
         syncing={anySyncRunning}
         demoMode={demoMode}
+        updateStatus={updateStatus}
+        onUpdateStatusChange={setUpdateStatus}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
         onChangeGap={updateGap}
         onChangeWorkScope={updateWorkScope}
         onTriggerSync={() => void handleTriggerSync()}
@@ -1026,6 +1046,15 @@ export function App() {
         }}
         onClose={() => setSettingsOpen(false)}
         onDataChanged={bump}
+        onToast={showToast}
+      />
+
+      {/* Desktop One-Click Update / CLI Upgrade Notice Modal */}
+      <UpdateModal
+        open={updateModalOpen}
+        status={updateStatus}
+        onStatusChange={setUpdateStatus}
+        onClose={() => setUpdateModalOpen(false)}
         onToast={showToast}
       />
 

@@ -1340,5 +1340,25 @@ export async function staticDemoRequest<T>(
 
   if (pathname === '/api/sources') return ds.sources as T;
 
+  if (pathname === '/api/update/status') {
+    return {
+      currentVersion: ds.sources.version ?? '0.2.5',
+      latestVersion: null,
+      hasUpdate: false,
+      releaseUrl: null,
+      publishedAt: null,
+      isDesktop: false,
+      installKind: 'cli',
+      canAutoApply: false,
+      blockedReason: null,
+      asset: null,
+      updateCheckEnabled: true,
+      checkedAt: null,
+      checkError: null,
+      demoMode: true,
+      progress: { stage: 'idle', downloadedBytes: 0, totalBytes: 0, percent: 0, error: null },
+    } as T;
+  }
+
   throw new Error(`Unsupported static demo endpoint: ${method} ${pathname}`);
 }

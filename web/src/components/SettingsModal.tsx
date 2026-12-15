@@ -15,6 +15,7 @@ import type {
   ScopeConfig,
   ScopeFilter,
   SourcesResponse,
+  UpdateStatusResponse,
   WorkScope,
 } from '../api.ts';
 import { useI18n } from '../i18n.ts';
@@ -34,6 +35,9 @@ interface SettingsModalProps {
   refreshKey: number;
   syncing: boolean;
   demoMode?: boolean;
+  updateStatus?: UpdateStatusResponse | null;
+  onUpdateStatusChange?: (next: UpdateStatusResponse) => void;
+  onOpenUpdateModal?: () => void;
   onChangeGap: (gap: number) => void;
   onChangeWorkScope?: (scope: ScopeFilter) => void;
   onTriggerSync: () => void;
@@ -52,6 +56,9 @@ export function SettingsModal({
   refreshKey,
   syncing,
   demoMode = false,
+  updateStatus = null,
+  onUpdateStatusChange,
+  onOpenUpdateModal,
   onChangeGap,
   onChangeWorkScope,
   onTriggerSync,
@@ -65,6 +72,7 @@ export function SettingsModal({
   const [data, setData] = useState<SourcesResponse | null>(null);
   const [runs, setRuns] = useState<RecentRunItem[]>([]);
   const [saving, setSaving] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingSkills, setInstallingSkills] = useState(false);
   const [showManualMcpJson, setShowManualMcpJson] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
@@ -340,6 +348,53 @@ export function SettingsModal({
       onToast((err as Error).message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const toggleUpdateCheck = async (nextEnabled: boolean) => {
+    if (guardDemoWrite()) return;
+    setSaving(true);
+    try {
+      await api.updateSettings({ updateCheck: nextEnabled });
+      await loadAll();
+      if (updateStatus) {
+        onUpdateStatusChange?.({ ...updateStatus, updateCheckEnabled: nextEnabled });
+      }
+      onToast(
+        nextEnabled
+          ? bi('已开启自动检查更新', 'Automatic update checks enabled')
+          : bi('已关闭自动检查更新（仍可随时手动检查）', 'Automatic update checks disabled (you can still check manually)'),
+      );
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    if (guardDemoWrite()) return;
+    setCheckingUpdate(true);
+    try {
+      const next = await api.updateStatus(true);
+      onUpdateStatusChange?.(next);
+      if (next.hasUpdate) {
+        onClose();
+        onOpenUpdateModal?.();
+      } else if (next.checkError) {
+        onToast(bi(`检查更新失败：${next.checkError}`, `Update check failed: ${next.checkError}`));
+      } else {
+        onToast(
+          bi(
+            `当前已是最新版本 (v${next.currentVersion})`,
+            `You're up to date (v${next.currentVersion})`,
+          ),
+        );
+      }
+    } catch (err) {
+      onToast(bi(`检查更新失败：${(err as Error).message}`, `Update check failed: ${(err as Error).message}`));
+    } finally {
+      setCheckingUpdate(false);
     }
   };
 
@@ -2131,6 +2186,86 @@ export function SettingsModal({
                 )}
               </div>
             </>
+          )}
+        </div>
+
+        {/* Version & Updates Footer Strip */}
+        <div
+          className="hair-t"
+          data-testid="settings-version-strip"
+          style={{
+            padding: '10px 20px',
+            background: 'var(--subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <span className="mono" style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>
+              {data?.version ?? updateStatus?.currentVersion
+                ? `idid v${data?.version ?? updateStatus?.currentVersion}`
+                : 'idid'}
+            </span>
+            {!isDemo && updateStatus?.hasUpdate && updateStatus.latestVersion && onOpenUpdateModal ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenUpdateModal();
+                }}
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent)',
+                  border: '1px solid var(--line)',
+                  cursor: 'pointer',
+                }}
+              >
+                {bi(`发现新版 v${updateStatus.latestVersion}`, `New v${updateStatus.latestVersion}`)}
+              </button>
+            ) : !isDemo && updateStatus?.checkedAt && !updateStatus.checkError ? (
+              <span style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+                {bi('已是最新', 'Up to date')}
+              </span>
+            ) : null}
+          </div>
+
+          {!isDemo && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="mac-btn"
+                style={{
+                  height: 26,
+                  fontSize: 12,
+                  color: (data?.updateCheck ?? updateStatus?.updateCheckEnabled ?? true) ? 'var(--c-green)' : 'var(--ink-3)',
+                }}
+                disabled={saving}
+                onClick={() =>
+                  void toggleUpdateCheck(!(data?.updateCheck ?? updateStatus?.updateCheckEnabled ?? true))
+                }
+                title={bi('启动时后台静默检查是否有新版本（24 小时缓存）', 'Quietly check for updates on launch (24h cache)')}
+              >
+                {(data?.updateCheck ?? updateStatus?.updateCheckEnabled ?? true)
+                  ? bi('自动检查：开', 'Auto-check: On')
+                  : bi('自动检查：关', 'Auto-check: Off')}
+              </button>
+              <button
+                type="button"
+                className="mac-btn"
+                style={{ height: 26, fontSize: 12 }}
+                disabled={checkingUpdate}
+                onClick={() => void handleCheckUpdates()}
+              >
+                {checkingUpdate ? bi('检查中…', 'Checking…') : bi('检查更新', 'Check for updates')}
+              </button>
+            </div>
           )}
         </div>
       </div>

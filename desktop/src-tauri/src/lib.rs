@@ -18,7 +18,12 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const READY_PREFIX: &str = "IDID_READY_URL=";
+const EXIT_FOR_UPDATE_MARKER: &str = "IDID_DESKTOP_EXIT_FOR_UPDATE";
 const STARTUP_TIMEOUT_SECS: u64 = 25;
+
+fn is_exit_for_update_line(line: &str) -> bool {
+    line.trim() == EXIT_FOR_UPDATE_MARKER
+}
 #[cfg(any(target_os = "macos", test))]
 const ENV_START_MARKER: &[u8] = b"__IDID_ENV_START__";
 #[cfg(any(target_os = "macos", test))]
@@ -454,7 +459,12 @@ fn launch_sidecar(app: &AppHandle, state: &SidecarState) -> Result<(), String> {
         }
     }
 
+    if let Ok(exe) = env::current_exe() {
+        cmd.env("IDID_DESKTOP_EXE", clean_windows_path(exe));
+    }
+
     cmd.env("IDID_DESKTOP", "1")
+        .env("IDID_DESKTOP_PID", std::process::id().to_string())
         .env("PATH", build_runtime_path(shell_path.as_deref()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -504,7 +514,14 @@ fn launch_sidecar(app: &AppHandle, state: &SidecarState) -> Result<(), String> {
         let tail_ref = Arc::clone(&stderr_tail);
         thread::spawn(move || {
             let reader = BufReader::new(out_stream);
+            let mut updating = false;
             for line in reader.lines().map_while(Result::ok) {
+                if is_exit_for_update_line(&line) {
+                    updating = true;
+                    ready_ref.store(true, Ordering::SeqCst);
+                    app_handle.exit(0);
+                    break;
+                }
                 if !ready_ref.load(Ordering::SeqCst) {
                     if let Some(raw_url) = line.trim().strip_prefix(READY_PREFIX) {
                         if let Ok(url) = Url::parse(raw_url.trim()) {
@@ -516,7 +533,7 @@ fn launch_sidecar(app: &AppHandle, state: &SidecarState) -> Result<(), String> {
                     }
                 }
             }
-            if !ready_ref.load(Ordering::SeqCst) {
+            if !ready_ref.load(Ordering::SeqCst) && !updating {
                 let tail = tail_ref
                     .lock()
                     .map(|v| v.join("\n"))
@@ -585,8 +602,16 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_windows_path, extract_marked_shell_env};
+    use super::{clean_windows_path, extract_marked_shell_env, is_exit_for_update_line};
     use std::path::PathBuf;
+
+    #[test]
+    fn exit_for_update_line_matches_control_marker() {
+        assert!(is_exit_for_update_line("IDID_DESKTOP_EXIT_FOR_UPDATE"));
+        assert!(is_exit_for_update_line("  IDID_DESKTOP_EXIT_FOR_UPDATE\r\n"));
+        assert!(!is_exit_for_update_line("IDID_READY_URL=http://127.0.0.1:3777"));
+        assert!(!is_exit_for_update_line("prefix IDID_DESKTOP_EXIT_FOR_UPDATE"));
+    }
 
     #[test]
     fn extract_marked_shell_env_parses_nul_env_and_filters_keys() {

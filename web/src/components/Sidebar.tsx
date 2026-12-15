@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { colorSlot } from '../api.ts';
-import type { TopicTreeNode } from '../api.ts';
+import type { TopicTreeNode, UpdateStatusResponse } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { TopicGlyph } from './AgentBadge.tsx';
 import { IdidLogo } from './IdidLogo.tsx';
@@ -32,6 +32,7 @@ interface SidebarProps {
   unclassifiedCount: number;
   theme: 'light' | 'dark';
   demoMode?: boolean;
+  updateStatus?: UpdateStatusResponse | null;
   isDrawer?: boolean;
   onCollapseDesktop?: () => void;
   onCloseDrawer?: () => void;
@@ -39,6 +40,7 @@ interface SidebarProps {
   onSelectTopic: (topicId: string) => void;
   onOpenSearch: () => void;
   onOpenSettings: () => void;
+  onOpenUpdate?: () => void;
   onToggleTheme: () => void;
   onCreateTopic: (name: string, parentId: string | null) => Promise<void>;
   onDemoWriteBlocked?: () => void;
@@ -53,6 +55,7 @@ export function Sidebar({
   unclassifiedCount,
   theme,
   demoMode = false,
+  updateStatus = null,
   isDrawer = false,
   onCollapseDesktop,
   onCloseDrawer,
@@ -60,6 +63,7 @@ export function Sidebar({
   onSelectTopic,
   onOpenSearch,
   onOpenSettings,
+  onOpenUpdate,
   onToggleTheme,
   onCreateTopic,
   onDemoWriteBlocked,
@@ -449,7 +453,7 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Footer: Settings + Theme */}
+      {/* Footer: Settings + Optional Update Pill + Theme */}
       <div
         className="hair-t"
         style={{
@@ -457,19 +461,66 @@ export function Sidebar({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
+          gap: 6,
         }}
       >
-        <button
-          type="button"
-          className="mac-btn-ghost"
-          onClick={() => {
-            onCloseDrawer?.();
-            onOpenSettings();
-          }}
-        >
-          <Settings size={15} strokeWidth={1.6} />
-          <span>{bi('设置', 'Settings')}</span>
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+          <button
+            type="button"
+            className="mac-btn-ghost"
+            onClick={() => {
+              onCloseDrawer?.();
+              onOpenSettings();
+            }}
+          >
+            <Settings size={15} strokeWidth={1.6} />
+            <span>{bi('设置', 'Settings')}</span>
+          </button>
+
+          {!demoMode && updateStatus?.hasUpdate && updateStatus.latestVersion && onOpenUpdate && (
+            <button
+              type="button"
+              data-testid="sidebar-update-pill"
+              onClick={() => {
+                onCloseDrawer?.();
+                onOpenUpdate();
+              }}
+              title={bi(
+                `发现新版本 v${updateStatus.latestVersion}，点击查看更新`,
+                `New version v${updateStatus.latestVersion} available`,
+              )}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                height: 23,
+                padding: '0 8px',
+                borderRadius: 999,
+                fontSize: 11.5,
+                fontWeight: 500,
+                background: 'var(--accent-soft)',
+                color: 'var(--accent)',
+                border: '1px solid var(--line)',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+              }}
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: 'var(--accent)',
+                  flexShrink: 0,
+                }}
+              />
+              <span className="num">
+                {bi(`新版 v${updateStatus.latestVersion}`, `v${updateStatus.latestVersion}`)}
+              </span>
+            </button>
+          )}
+        </div>
 
         <button
           type="button"

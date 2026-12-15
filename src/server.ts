@@ -10,11 +10,13 @@ import {
   CLI_RUNNERS,
   defaultConfigPath,
   hostsToSync,
+  ididHome,
   loadConfig,
   normalizePrivacyCwd,
   resolvedRunnerConfig,
   resolvedScheduleConfig,
   resolvedScopeConfig,
+  resolvedUpdateCheck,
   saveConfig,
 } from './config.ts';
 import type {
@@ -33,6 +35,8 @@ import { overview, readSession } from './core/read.ts';
 import { JobManager } from './core/runner.ts';
 import type { DetectedRunner, JobManagerOptions } from './core/runner.ts';
 import { ServerScheduler } from './core/scheduler.ts';
+import { UpdateManager, readPackageVersion } from './core/updater.ts';
+import type { UpdateManagerOptions } from './core/updater.ts';
 import {
   calendarView,
   dashboardOverview,
@@ -126,6 +130,8 @@ export interface HttpServerOptions {
   demoMode?: boolean;
   demoDbs?: { en: DatabaseSync; zh: DatabaseSync };
   runnerOptions?: Pick<JobManagerOptions, 'spawnFn' | 'detectFn' | 'home'>;
+  onExitForUpdate?: () => void;
+  updaterOptions?: Partial<UpdateManagerOptions>;
 }
 
 class HttpError extends Error {
@@ -465,6 +471,17 @@ export function createHttpServer(opts: HttpServerOptions): {
     statePath: opts.dbPath !== ':memory:' ? join(dirname(opts.dbPath), 'scheduler-state.json') : undefined,
   });
 
+  const packageVersion = readPackageVersion(repoDir);
+  const updateHomeDir = opts.dbPath !== ':memory:' ? dirname(opts.dbPath) : ididHome();
+  const updater = new UpdateManager({
+    currentVersion: packageVersion,
+    homeDir: updateHomeDir,
+    getUpdateCheckEnabled: () => resolvedUpdateCheck(loadServerConfig(opts.configPath)),
+    demoMode: opts.demoMode,
+    onExitForUpdate: opts.onExitForUpdate,
+    ...opts.updaterOptions,
+  });
+
   const applyHostAgentToggle = (
     currentHosts: Host[] | null,
     hostName: string,
@@ -554,6 +571,30 @@ export function createHttpServer(opts: HttpServerOptions): {
       // 0. GET /api/health
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, { ok: true, desktop: process.env.IDID_DESKTOP === '1' });
+        return;
+      }
+
+      // 0b. Desktop / CLI update check, apply, and cancel
+      if (method === 'GET' && pathname === '/api/update/status') {
+        const force = qs.get('force') === '1' || qs.get('force') === 'true';
+        const status = await updater.check(force);
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/update/apply') {
+        try {
+          const status = await updater.startApply();
+          sendJson(res, 202, status);
+        } catch (err) {
+          throw new HttpError(400, (err as Error).message);
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/update/cancel') {
+        const status = updater.cancelApply();
+        sendJson(res, 200, status);
         return;
       }
 
@@ -1448,6 +1489,8 @@ export function createHttpServer(opts: HttpServerOptions): {
         sendJson(res, 200, {
           ...data,
           repoDir,
+          version: packageVersion,
+          updateCheck: resolvedUpdateCheck(config),
           syncing,
           syncState,
           demoMode: Boolean(opts.demoMode),
@@ -1555,6 +1598,14 @@ export function createHttpServer(opts: HttpServerOptions): {
         const current = loadServerConfig(opts.configPath);
         let nextRunner: RunnerConfig | undefined = current.runner;
         let nextSchedule: ScheduleConfig | undefined = current.schedule;
+        let nextUpdateCheck: boolean | undefined = current.updateCheck;
+
+        if (body.updateCheck !== undefined) {
+          if (typeof body.updateCheck !== 'boolean') {
+            throw new InputError('updateCheck must be a boolean');
+          }
+          nextUpdateCheck = body.updateCheck;
+        }
 
         if (body.runner !== undefined) {
           if (typeof body.runner !== 'object' || body.runner === null) {
@@ -1679,11 +1730,13 @@ export function createHttpServer(opts: HttpServerOptions): {
           hosts: nextHosts,
           ...(nextRunner !== undefined ? { runner: nextRunner } : {}),
           ...(nextSchedule !== undefined ? { schedule: nextSchedule } : {}),
+          ...(nextUpdateCheck !== undefined ? { updateCheck: nextUpdateCheck } : {}),
         });
         sendJson(res, 200, {
           config: saved,
           runner: resolvedRunnerConfig(saved),
           schedule: scheduler.status(),
+          updateCheck: resolvedUpdateCheck(saved),
         });
         return;
       }
