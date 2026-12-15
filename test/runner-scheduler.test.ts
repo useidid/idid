@@ -2095,11 +2095,12 @@ test('desktop startup catch-up: overdue schedule slots, persisted state, disable
 
 test('topicsReviewed splits unlinked sessions into 待归类 (null) and 临时对话 (__adhoc__) across calendarView, dashboardOverview, and GET /api/sessions/:id', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'idid-adhoc-split-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
   const dbPath = join(dir, 'idid.db');
   const db = openDatabase(dbPath);
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
 
   const dayStart = Date.UTC(2026, 5, 15, 0, 0, 0);
   const sTopic = seed(db, 'topic-sess', [
