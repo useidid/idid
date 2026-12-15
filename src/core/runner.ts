@@ -506,6 +506,88 @@ function parseTomlTopString(filePath: string, key: string): string | null {
   }
 }
 
+const SAFE_CODEX_MCP_NAME = /^[A-Za-z0-9_-]+$/;
+
+function codexHomeDir(home: string): string {
+  const override = process.env.CODEX_HOME?.trim();
+  if (override && resolve(home) === resolve(homedir())) {
+    return resolve(override);
+  }
+  return join(home, '.codex');
+}
+
+/**
+ * Extracts non-`idid` MCP server names from a Codex `config.toml` that are safe to disable via
+ * `-c mcp_servers.<name>.enabled=false`. Server names containing dots or other special characters
+ * are skipped because Codex's `-c` path parser splits on `.` and rejects quoted dotted keys.
+ */
+export function listOtherCodexMcpServers(configTomlPath: string): string[] {
+  if (!existsSync(configTomlPath)) return [];
+  try {
+    const text = readFileSync(configTomlPath, 'utf8');
+    const found = new Set<string>();
+    let inMcpServersTable = false;
+
+    const record = (rawName: string) => {
+      const name = rawName.trim();
+      if (!name || name === 'idid') return;
+      if (SAFE_CODEX_MCP_NAME.test(name)) found.add(name);
+    };
+
+    const extractFirstKey = (expr: string): string | null => {
+      const s = expr.trim();
+      if (!s) return null;
+      if (s.startsWith('"')) {
+        const m = /^"([^"]+)"(?:\s*(?:\.|=|$))/.exec(s);
+        return m?.[1] ?? null;
+      }
+      if (s.startsWith("'")) {
+        const m = /^'([^']+)'(?:\s*(?:\.|=|$))/.exec(s);
+        return m?.[1] ?? null;
+      }
+      const m = /^([^\s.=]+)/.exec(s);
+      return m?.[1] ?? null;
+    };
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+
+      if (trimmed.startsWith('[')) {
+        if (trimmed.startsWith('[[')) {
+          inMcpServersTable = false;
+          continue;
+        }
+        const headerMatch = /^\[\s*([^\]]+?)\s*\](?:\s*#.*)?$/.exec(trimmed);
+        if (!headerMatch?.[1]) {
+          inMcpServersTable = false;
+          continue;
+        }
+        const header = headerMatch[1].trim();
+        if (header === 'mcp_servers') {
+          inMcpServersTable = true;
+        } else if (header.startsWith('mcp_servers.')) {
+          inMcpServersTable = false;
+          const name = extractFirstKey(header.slice('mcp_servers.'.length));
+          if (name) record(name);
+        } else {
+          inMcpServersTable = false;
+        }
+        continue;
+      }
+
+      if (inMcpServersTable) {
+        const name = extractFirstKey(trimmed);
+        if (name) record(name);
+      }
+    }
+
+    return [...found];
+  } catch {
+    return [];
+  }
+}
+
 function readModelsCache(filePath: string): ModelOption[] {
   if (!existsSync(filePath)) return [];
   try {
@@ -1353,22 +1435,26 @@ const RUNNER_SPECS: readonly RunnerSpec[] = [
     loginCommand: 'codex login',
     effortSupported: true,
     allowCustomModel: true,
-    inspectDefaults() {
-      // codex exec passes --ignore-user-config so it does NOT read ~/.codex/config.toml unless explicit flags are given.
+    inspectDefaults(home) {
+      const configPath = join(codexHomeDir(home), 'config.toml');
+      const cfgModel = parseTomlTopString(configPath, 'model');
+      const cfgEffort = parseTomlTopString(configPath, 'model_reasoning_effort');
       return {
-        defaultModel: null,
-        defaultModelLabel: 'CLI 内置默认（不读 user config）',
-        defaultEffort: null,
+        defaultModel: cfgModel,
+        defaultModelLabel: cfgModel ?? 'Codex 默认模型',
+        defaultEffort: cfgEffort,
       };
     },
     listLocalModels(home) {
-      const models = readModelsCache(join(home, '.codex', 'models_cache.json'));
-      const cfgModel = parseTomlTopString(join(home, '.codex', 'config.toml'), 'model');
+      const codexDir = codexHomeDir(home);
+      const configPath = join(codexDir, 'config.toml');
+      const models = readModelsCache(join(codexDir, 'models_cache.json'));
+      const cfgModel = parseTomlTopString(configPath, 'model');
       if (cfgModel && !models.some((m) => m.id === cfgModel)) {
         models.unshift({
           id: cfgModel,
           label: `${cfgModel}（~/.codex/config.toml）`,
-          defaultEffort: parseTomlTopString(join(home, '.codex', 'config.toml'), 'model_reasoning_effort'),
+          defaultEffort: parseTomlTopString(configPath, 'model_reasoning_effort'),
           supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         });
       }
@@ -1377,12 +1463,16 @@ const RUNNER_SPECS: readonly RunnerSpec[] = [
     buildSpawn(ctx) {
       const argsForMcp = mcpArgs(ctx.cliTsPath, ctx.dbPath);
       const tomlArgs = `[${argsForMcp.map(tomlString).join(',')}]`;
+      const configPath = join(codexHomeDir(ctx.home), 'config.toml');
+      const otherMcps = listOtherCodexMcpServers(configPath);
       const args = [
         'exec',
         '--ephemeral',
-        '--ignore-user-config',
         '--skip-git-repo-check',
         '--json',
+        '-c',
+        'approval_policy="never"',
+        ...otherMcps.flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]),
         '-c',
         `mcp_servers.idid.command=${tomlString(process.execPath)}`,
         '-c',

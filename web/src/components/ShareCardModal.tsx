@@ -354,19 +354,19 @@ export function ShareCardModal({
 
   return (
     <div className="overlay-mask" onClick={onClose}>
-      <div className="modal-sheet" style={{ maxWidth: 530 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-sheet" style={{ maxWidth: showScopeToggle ? 590 : 530 }} onClick={(e) => e.stopPropagation()}>
         <div
           className="hair-b"
           style={{
             padding: '13px 20px',
             display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
+            flexWrap: 'nowrap',
+            alignItems: 'flex-start',
             justifyContent: 'space-between',
             gap: 10,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
             <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{bi('画像卡', 'Share Card')}</h3>
             <div className="mac-seg" role="tablist" aria-label={bi('切换画像卡周期', 'Card period')}>
               {(
@@ -434,7 +434,13 @@ export function ShareCardModal({
               </button>
             </div>
           </div>
-          <button type="button" className="mac-icon-btn" onClick={onClose} title={bi('关闭', 'Close')}>
+          <button
+            type="button"
+            className="mac-icon-btn"
+            style={{ flexShrink: 0 }}
+            onClick={onClose}
+            title={bi('关闭', 'Close')}
+          >
             <X size={15} strokeWidth={1.6} />
           </button>
         </div>

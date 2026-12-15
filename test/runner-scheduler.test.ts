@@ -12,6 +12,7 @@ import {
   detectCliRunners,
   formatMcpToolPhase,
   hasEmbeddedAgyEffort,
+  listOtherCodexMcpServers,
   parseAgyModelsOutput,
   parseCliStreamEvent,
   parseOpenCodeModelsOutput,
@@ -185,7 +186,7 @@ test('CLI Runner executes plugin, reports exact DB summary via SSE, and cleanly 
           statusNote: '已安装',
           loginCommand: 'codex login',
           defaultModel: null,
-          defaultModelLabel: 'CLI 内置默认（不读 user config）',
+          defaultModelLabel: 'Codex 默认模型',
           defaultEffort: null,
           effortSupported: true,
           allowCustomModel: true,
@@ -362,7 +363,7 @@ test('CLI Runner marks job failed when stream reports turn.failed even with exit
           statusNote: '已安装',
           loginCommand: 'codex login',
           defaultModel: null,
-          defaultModelLabel: 'CLI 内置默认（不读 user config）',
+          defaultModelLabel: 'Codex 默认模型',
           defaultEffort: null,
           effortSupported: true,
           allowCustomModel: true,
@@ -597,8 +598,9 @@ test('runner model discovery, effort passthrough, agy embedded-effort guard, and
   const codexDef = detected.find((r) => r.id === 'codex')!;
   const agyDef = detected.find((r) => r.id === 'agy')!;
   const claudeDef = detected.find((r) => r.id === 'claude')!;
-  assert.equal(codexDef.defaultModel, null);
-  assert.ok(codexDef.defaultModelLabel.includes('不读 user config'));
+  assert.equal(codexDef.defaultModel, 'gpt-6.2-sol');
+  assert.equal(codexDef.defaultModelLabel, 'gpt-6.2-sol');
+  assert.equal(codexDef.defaultEffort, 'max');
   assert.equal(agyDef.defaultModel, 'Gemini 4 Neon (XHigh)');
   assert.equal(agyDef.defaultEffort, 'xhigh');
   assert.equal(claudeDef.defaultModel, 'opus[1m]');
@@ -2183,4 +2185,139 @@ test('topicsReviewed splits unlinked sessions into 待归类 (null) and 临时�
   assert.equal(ovAdhocOnly.groups.find((g) => g.id === null), undefined);
   const gAdhocAll = ovAdhocOnly.groups.find((g) => g.id === ADHOC_GROUP_ID);
   assert.ok(gAdhocAll && gAdhocAll.name === '临时对话' && gAdhocAll.sessions === 2);
+});
+
+test('codex runner reads user config.toml, omits --ignore-user-config, sets approval_policy=never, and disables only safe non-idid MCPs', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-codex-cfg-'));
+  const fakeHome = join(dir, 'home');
+  const emptyHome = join(dir, 'empty-home');
+  const fakeBin = join(dir, 'bin');
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+  mkdirSync(emptyHome, { recursive: true });
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(
+    join(skillsDir, 'auto-classify', 'SKILL.md'),
+    '---\nname: auto-classify\ndescription: classify\n---\nClassify.',
+  );
+
+  const codexBinName = process.platform === 'win32' ? 'codex.cmd' : 'codex';
+  const codexBin = join(fakeBin, codexBinName);
+  writeFileSync(codexBin, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const configTomlPath = join(fakeHome, '.codex', 'config.toml');
+  writeFileSync(
+    configTomlPath,
+    [
+      'model_provider = "relay"',
+      'model = "gpt-5.4-relay"',
+      'model_reasoning_effort = "high"',
+      'approval_policy = "on-request"',
+      '',
+      '[model_providers.relay]',
+      'name = "relay"',
+      'base_url = "https://relay.example.com/v1"',
+      'env_key = "RELAY_API_KEY"',
+      '',
+      '# [mcp_servers.commented-out]',
+      '# command = "noop"',
+      '',
+      '[mcp_servers.github]',
+      'command = "npx"',
+      '',
+      '[mcp_servers.my-mcp]',
+      'command = "node"',
+      '',
+      '[mcp_servers.my-mcp.env]',
+      'FOO = "bar"',
+      '',
+      '[mcp_servers."a.b"]',
+      'command = "node"',
+      '',
+      '[mcp_servers.idid]',
+      'command = "idid"',
+    ].join('\n'),
+  );
+
+  // 1. listOtherCodexMcpServers parses safe names, deduplicates subtables, skips comments, idid, and dotted keys
+  assert.deepEqual(listOtherCodexMcpServers(configTomlPath), ['github', 'my-mcp']);
+
+  // 2. inspectDefaults reads model & reasoning effort from config.toml, and falls back cleanly when absent
+  const detected = detectCliRunners({ envPath: fakeBin, home: fakeHome });
+  const codexDef = detected.find((r) => r.id === 'codex')!;
+  assert.equal(codexDef.defaultModel, 'gpt-5.4-relay');
+  assert.equal(codexDef.defaultModelLabel, 'gpt-5.4-relay');
+  assert.equal(codexDef.defaultEffort, 'high');
+
+  const detectedEmpty = detectCliRunners({ envPath: fakeBin, home: emptyHome });
+  const codexEmpty = detectedEmpty.find((r) => r.id === 'codex')!;
+  assert.equal(codexEmpty.defaultModel, null);
+  assert.equal(codexEmpty.defaultModelLabel, 'Codex 默认模型');
+  assert.equal(codexEmpty.defaultEffort, null);
+
+  // 3. buildSpawn omits --ignore-user-config, sets approval_policy="never", disables github & my-mcp once, preserves idid MCP
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const dayStart = Date.UTC(2026, 5, 15, 0, 0, 0);
+  seed(db, 'codex-relay-s1', [
+    turn('cr-1', 0, 120, { startedAt: dayStart + 3600_000, endedAt: dayStart + 3720_000 }),
+  ]);
+
+  const spawnArgsList: string[][] = [];
+  const mockSpawn = ((_cmd: string, args: string[]) => {
+    spawnArgsList.push(args);
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+    setTimeout(() => {
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 10);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: {
+      home: fakeHome,
+      spawnFn: mockSpawn,
+      detectFn: () => detected,
+    },
+  });
+  const port = await listenOnSafePort(server);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'codex' }),
+    });
+    assert.equal(res.status, 202);
+    const { job } = (await res.json()) as { job: { id: string } };
+    await (await fetch(`http://127.0.0.1:${port}/api/jobs/${job.id}/events`)).text();
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  assert.equal(spawnArgsList.length, 1);
+  const args = spawnArgsList[0]!;
+  assert.equal(args.includes('--ignore-user-config'), false);
+  assert.ok(args.includes('approval_policy="never"'));
+  assert.equal(args.filter((a) => a === 'mcp_servers.github.enabled=false').length, 1);
+  assert.equal(args.filter((a) => a === 'mcp_servers.my-mcp.enabled=false').length, 1);
+  assert.equal(args.some((a) => a.includes('a.b')), false);
+  assert.equal(args.some((a) => a.includes('commented-out')), false);
+  assert.equal(args.includes('mcp_servers.idid.enabled=false'), false);
+  assert.ok(args.includes('mcp_servers.idid.enabled=true'));
+  assert.ok(args.some((a) => a.startsWith('mcp_servers.idid.command=')));
 });
