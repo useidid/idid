@@ -514,57 +514,54 @@ test('syncCodex skips writing to the database when state_5.sqlite names and arch
   const dbDir = mkdtempSync(join(tmpdir(), 'idid-codex-noop-'));
   const dbPath = join(dbDir, 'idid.db');
   const statePath = join(root, 'state_5.sqlite');
-  const state = new DatabaseSync(statePath);
-  const db = openDatabase(dbPath);
-  const observer = new DatabaseSync(dbPath, { readOnly: true });
-  t.after(() => {
-    try {
-      observer.close();
-    } catch {
-      // ignore
-    }
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
-    try {
-      state.close();
-    } catch {
-      // ignore
+  let state: DatabaseSync | undefined;
+  let db: ReturnType<typeof openDatabase> | undefined;
+  let observer: DatabaseSync | undefined;
+  // Close handles before returning so codexRoot(t)'s earlier FIFO t.after rmSync does not hit EBUSY on Windows.
+  try {
+    state = new DatabaseSync(statePath);
+    db = openDatabase(dbPath);
+    observer = new DatabaseSync(dbPath, { readOnly: true });
+
+    write(root, '10-00-00', P, rollout([meta(P), ...wholeTurn('p1', 10)]));
+    write(root, '11-00-00', F, rollout([meta(F), ...wholeTurn('f1', 20)]));
+    state.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT, name TEXT, archived INTEGER);
+      INSERT INTO threads VALUES
+        ('${P}', 'ask p1', 'ask p1', 'Alpha', 0),
+        ('${F}', 'ask f1', 'ask f1', 'Beta', 1)`);
+
+    await syncCodex(db, { host: 'local', root, privacy: [] });
+
+    const totalChanges = () => Number((db!.prepare('SELECT total_changes() AS n').get() as { n: number }).n);
+    const dataVersion = () => Number((observer!.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
+
+    const changesBefore = totalChanges();
+    const versionBefore = dataVersion();
+
+    const second = await syncCodex(db, { host: 'local', root, privacy: [] });
+    assert.equal(second.unchanged, 2);
+    assert.equal(totalChanges(), changesBefore);
+    assert.equal(dataVersion(), versionBefore);
+
+    state.exec(`UPDATE threads SET name = 'Alpha renamed', archived = 1 WHERE id = '${P}'`);
+    const third = await syncCodex(db, { host: 'local', root, privacy: [] });
+    assert.equal(third.unchanged, 2);
+    assert.equal(totalChanges(), changesBefore + 1);
+    assert.notEqual(dataVersion(), versionBefore);
+    assert.deepEqual(
+      rows(db, `SELECT title, json_extract(extra, '$.archived') AS archived FROM sessions WHERE id = 'codex:${P}'`),
+      [{ title: 'Alpha renamed', archived: 1 }],
+    );
+  } finally {
+    for (const handle of [observer, db, state]) {
+      try {
+        handle?.close();
+      } catch {
+        // ignore
+      }
     }
     rmSync(dbDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  });
-
-  write(root, '10-00-00', P, rollout([meta(P), ...wholeTurn('p1', 10)]));
-  write(root, '11-00-00', F, rollout([meta(F), ...wholeTurn('f1', 20)]));
-  state.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT, name TEXT, archived INTEGER);
-    INSERT INTO threads VALUES
-      ('${P}', 'ask p1', 'ask p1', 'Alpha', 0),
-      ('${F}', 'ask f1', 'ask f1', 'Beta', 1)`);
-
-  await syncCodex(db, { host: 'local', root, privacy: [] });
-
-  const totalChanges = () => Number((db.prepare('SELECT total_changes() AS n').get() as { n: number }).n);
-  const dataVersion = () => Number((observer.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
-
-  const changesBefore = totalChanges();
-  const versionBefore = dataVersion();
-
-  const second = await syncCodex(db, { host: 'local', root, privacy: [] });
-  assert.equal(second.unchanged, 2);
-  assert.equal(totalChanges(), changesBefore);
-  assert.equal(dataVersion(), versionBefore);
-
-  state.exec(`UPDATE threads SET name = 'Alpha renamed', archived = 1 WHERE id = '${P}'`);
-  const third = await syncCodex(db, { host: 'local', root, privacy: [] });
-  assert.equal(third.unchanged, 2);
-  assert.equal(totalChanges(), changesBefore + 1);
-  assert.notEqual(dataVersion(), versionBefore);
-  assert.deepEqual(
-    rows(db, `SELECT title, json_extract(extra, '$.archived') AS archived FROM sessions WHERE id = 'codex:${P}'`),
-    [{ title: 'Alpha renamed', archived: 1 }],
-  );
+  }
 });
 
 test('syncCodex drops input_text for guardian system reviews while keeping tokens and main input_text', async (t) => {

@@ -20,6 +20,20 @@ export function isGitRemoteUrl(raw: string): boolean {
   return GIT_URL_SCHEME.test(s) || SCP_GIT_URL.test(s);
 }
 
+const CODEX_DATED_DIR = /(?:^|\/)Documents\/Codex\/\d{4}-\d{2}-\d{2}(?:\/|-|$)/i;
+const SYSTEM_TEMP_DIR = /^(?:\/private)?\/tmp(?:\/|$)|^\/var\/folders(?:\/|$)|(?:^|\/)AppData\/Local\/Temp(?:\/|$)/i;
+
+/**
+ * Returns true for Codex client auto-created dated folders and OS standard temp
+ * directories, so they collapse into the unknown bucket when no Git remote URL exists.
+ */
+export function isEphemeralProjectPath(rawPath: string | null | undefined): boolean {
+  if (!rawPath) return false;
+  const normalized = rawPath.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return false;
+  return CODEX_DATED_DIR.test(normalized) || SYSTEM_TEMP_DIR.test(normalized);
+}
+
 /**
  * Strips common Git worktree path layouts so worktree sessions map back to
  * their parent repository even if the worktree folder no longer exists on disk.
@@ -124,6 +138,7 @@ export function canonicalRepo(
   const hasUrl = !isUnknownRepo(repoUrl);
   const hasCwd = !isUnknownRepo(cwd);
   if (!hasUrl && !hasCwd) return null;
+  if (!hasUrl && isEphemeralProjectPath(cwd)) return null;
 
   const primary = (hasUrl ? repoUrl! : cwd!).trim();
   const stripped = !isGitRemoteUrl(primary) && stripWorktreePath(primary).stripped;
