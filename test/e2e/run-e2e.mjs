@@ -528,15 +528,19 @@ async function main() {
     assert.equal(await claudeRunnerBtn.isDisabled(), false, 'Installed CLI must NEVER be disabled');
     const claudeRunnerText = await claudeRunnerBtn.innerText();
     assert.ok(claudeRunnerText.includes('Claude 默认模型'), `Expected default model subtitle, got: ${claudeRunnerText}`);
+    assert.ok(
+      await page.locator('[data-testid="toggle-uninstalled-runners"]').isVisible(),
+      'Uninstalled CLI should be tucked behind collapsed toggle in RunConfirmModal',
+    );
     await claudeRunnerBtn.click();
+    assert.ok(
+      await page.locator('[data-testid="runner-collapsed-row"]').isVisible(),
+      'Selecting an installed CLI must collapse the runner list to show model + effort immediately',
+    );
     assert.equal(
       await page.locator('.modal-sheet .mac-btn-primary').isDisabled(),
       false,
       'Selecting an installed CLI must enable the confirm button',
-    );
-    assert.ok(
-      await page.locator('[data-testid="toggle-uninstalled-runners"]').isVisible(),
-      'Uninstalled CLI should be tucked behind collapsed toggle in RunConfirmModal',
     );
     await assertZeroNativeSelects('RunConfirmModal');
     await page.keyboard.press('Escape');

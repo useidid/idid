@@ -7,7 +7,8 @@ import { formatLocal, parseTime } from '../time.ts';
 import type { Ms, OutcomeState, ScopeFilter, TurnStatus } from '../types.ts';
 import { DEFAULT_MAX_IDLE_GAP_MINUTES, agentTimeBySession } from './agent-time.ts';
 import { stats } from './stats.ts';
-import { listTopicsCatalog } from './write.ts';
+import { annualHighlights } from './web.ts';
+import { listLatestTopicProgress, listTopicsCatalog } from './write.ts';
 
 const INSIGHT_BRIEFING_PLUGINS = new Set([
   'insight-double-loop',
@@ -45,11 +46,13 @@ function cleanSnippet(raw: string | null | undefined, maxLen: number): string {
 }
 
 function focusBySessionInWindow(db: DatabaseSync, from: Ms, to: Ms, gapMinutes = 10): Map<string, number> {
+  // CROSS JOIN forces SQLite to drive from human_actions' partial time indexes
+  // (turns_human_started / turns_interrupted_ended) instead of scanning sessions_ignored.
   const actions = all<{ ts: Ms; sessionId: string }>(
     db,
     `SELECT h.ts, h.session_id AS sessionId
        FROM human_actions h
-       JOIN sessions s ON s.id = h.session_id
+      CROSS JOIN sessions s ON s.id = h.session_id
       WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
       ORDER BY h.ts`,
     from,
@@ -589,4 +592,278 @@ export function buildInsightBriefing(
     candidateSessionIds: picked.map((s) => s.id),
     markdown,
   };
+}
+
+function fmtTokensCompact(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+export interface YearlyReportBriefingResult {
+  year: number;
+  periodStart: string;
+  periodEnd: string;
+  fromMs: Ms;
+  toMs: Ms;
+  markdown: string;
+}
+
+/**
+ * Computes a compact Layer-1 annual facts briefing for `weekly-report` when generating
+ * a yearly report, preventing full-year session pagination from blowing up context windows.
+ */
+export function buildYearlyReportBriefing(
+  db: DatabaseSync,
+  opts: {
+    from?: string;
+    to?: string;
+    fromMs?: Ms;
+    toMs?: Ms;
+    timezone?: string;
+    lang?: 'zh' | 'en';
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
+    now?: Ms;
+  },
+): YearlyReportBriefingResult {
+  const tz = opts.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const now = opts.now ?? Date.now();
+  const isEn = opts.lang === 'en';
+  const scopeFilter: ScopeFilter = opts.scope ?? 'all';
+
+  const currentYear = Number(formatLocal(now, tz).slice(0, 4));
+  let fromMs = opts.fromMs ?? (opts.from ? parseTime(opts.from, tz) : parseTime(`${currentYear}-01-01`, tz));
+  let toMs = opts.toMs ?? (opts.to ? parseTime(opts.to, tz) : parseTime(`${currentYear + 1}-01-01`, tz));
+  if (toMs <= fromMs) toMs = fromMs + 365 * DAY_MS;
+
+  const year = opts.from && /^\d{4}-/.test(opts.from)
+    ? Number(opts.from.slice(0, 4))
+    : Number(formatLocal(fromMs, tz).slice(0, 4));
+  const periodStart = opts.from ?? formatLocal(fromMs, tz).slice(0, 10);
+  const periodEnd = opts.to ?? formatLocal(toMs, tz).slice(0, 10);
+
+  const summary = annualHighlights(db, {
+    year,
+    from: fromMs,
+    to: toMs,
+    timezone: tz,
+    groupBy: 'topic',
+    scope: scopeFilter,
+    scopeConfig: opts.scopeConfig,
+    now,
+  });
+
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const st = stats(db, { from: fromMs, to: toMs, timezone: tz, sessionIds: allowedIds });
+
+  const scopeNote =
+    scopeFilter === 'work'
+      ? isEn
+        ? ' · Scope: Work only'
+        : ' · 范围：仅工作'
+      : scopeFilter === 'personal'
+        ? isEn
+          ? ' · Scope: Personal only'
+          : ' · 范围：仅个人'
+        : '';
+
+  const lines: string[] = [
+    isEn
+      ? `## Pre-packed Layer-1 Annual Facts Briefing (${periodStart} to ${periodEnd}${scopeNote}, tz: ${tz})`
+      : `## 已预打包的年度事实简报（Layer-1 · ${periodStart} 至 ${periodEnd}${scopeNote} · 时区 ${tz}）`,
+    isEn
+      ? 'Computed directly from SQLite. Quote these numbers verbatim; do NOT paginate the entire year. Only call `read_session(sessionId, mode: "dialogue")` on 3–6 representative sessions below if a flagship milestone needs extra detail.'
+      : '以下数据由本地数据库精确汇总，直接作为权威口径引用即可，**无需全量翻阅全年会话**；仅在需要补充重点细节时，从下方挑选 3–6 条代表会话定向调用 `read_session(sessionId, mode: "dialogue")` 即可。',
+    '',
+    isEn ? '### 1. Exact Annual Overview' : '### 1. 全年精确总览',
+  ];
+
+  const peakDayText = summary.peakDay
+    ? isEn
+      ? `${summary.peakDay.date} (${fmtDur(summary.peakDay.focusTimeMs)}, ${summary.peakDay.sessions} sessions)`
+      : `${summary.peakDay.date}（专注 ${fmtDur(summary.peakDay.focusTimeMs)}，${summary.peakDay.sessions} 场对话）`
+    : isEn
+      ? 'none'
+      : '无';
+  const latestNightText = summary.latestNight
+    ? isEn
+      ? `${summary.latestNight.date} at ${summary.latestNight.time}`
+      : `${summary.latestNight.date} ${summary.latestNight.time}`
+    : isEn
+      ? 'None (zero 00:00–05:00 sessions)'
+      : '零熬夜（全年无 00:00–05:00 对话）';
+
+  if (isEn) {
+    lines.push(
+      `- **Human focus**: ${fmtDur(summary.focusTimeMs)} | **AI execution time**: ${fmtDur(summary.agentTimeMs)}`,
+      `- **Scale**: ${summary.sessions} main sessions | ${summary.activeDays} active days | **Longest streak**: ${summary.longestStreakDays} days | ${summary.activeHosts} machine(s)`,
+      `- **Tokens & Q&A**: ${fmtTokensCompact(summary.totalTokens)} total tokens | Pure Q&A & design: ${Math.round(summary.pureThinkingRatio)}%`,
+      `- **Facts**: Peak day ${peakDayText} | Latest night ${latestNightText}`,
+    );
+  } else {
+    lines.push(
+      `- **我专注**：${fmtDur(summary.focusTimeMs)}｜**AI 耗时**：${fmtDur(summary.agentTimeMs)}`,
+      `- **活跃规模**：${summary.sessions} 场主对话｜活跃 ${summary.activeDays} 天｜**最长连续**：${summary.longestStreakDays} 天｜跨 ${summary.activeHosts} 台机器`,
+      `- **Token 与纯问答**：总计 ${fmtTokensCompact(summary.totalTokens)} tokens｜纯问答与讨论占比 ${Math.round(summary.pureThinkingRatio)}%`,
+      `- **年度记录**：最拼一天 ${peakDayText}｜最晚一次 ${latestNightText}`,
+    );
+  }
+
+  // 2. 12-Month Rhythm Table (active months)
+  const activeMonths = summary.byMonth.filter((m) => m.focusTimeMs > 0 || m.sessions > 0);
+  lines.push('', isEn ? '### 2. Monthly Rhythm Progression' : '### 2. 12 个月节奏演进');
+  if (activeMonths.length === 0) {
+    lines.push(isEn ? '- No active sessions in this period.' : '- 该周期内暂无活跃对话。');
+  } else {
+    lines.push(
+      isEn
+        ? '| Month | Focus | Sessions | Top Focus Line |'
+        : '| 月份 | 专注时长 | 对话数 | 当月第一主线 |',
+      '| --- | --- | --- | --- |',
+    );
+    for (const m of activeMonths) {
+      const mLabel = isEn ? `${year}-${String(m.month).padStart(2, '0')}` : `${m.month} 月`;
+      lines.push(`| ${mLabel} | ${fmtDur(m.focusTimeMs)} | ${m.sessions} | ${m.topName ?? '-'} |`);
+    }
+  }
+
+  // 3. Top Topics with topic_progress & representative sessionIds (or Repo fallback if unclassified)
+  const namedTopics = st.byTopic.filter((t) => t.topicId !== null).slice(0, 10);
+  const linkedTurns = namedTopics.reduce((acc, t) => acc + t.turns, 0);
+  const useTopicSection = namedTopics.length > 0 && (st.turns === 0 || linkedTurns / Math.max(1, st.turns) >= 0.15);
+
+  const scopeClause =
+    allowedIds !== undefined
+      ? allowedIds.length === 0
+        ? ' AND 1 = 0'
+        : ' AND s.id IN (SELECT value FROM json_each(?))'
+      : '';
+  const scopeParam = allowedIds !== undefined && allowedIds.length > 0 ? [JSON.stringify(allowedIds)] : [];
+
+  if (useTopicSection) {
+    const topicIds = namedTopics.map((t) => t.topicId!);
+    const progressMap = listLatestTopicProgress(db, topicIds);
+    const statusMap = new Map<string, string>();
+    for (const r of all<{ id: string; status: string }>(
+      db,
+      `SELECT id, status FROM topics WHERE id IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(topicIds),
+    )) {
+      statusMap.set(r.id, r.status);
+    }
+
+    lines.push('', isEn ? '### 3. Top Topics, Progress & Representative Sessions' : '### 3. 年度 Top 事项进展与代表会话');
+    for (const t of namedTopics) {
+      const tid = t.topicId!;
+      const status = statusMap.get(tid) ?? 'active';
+      const prog = progressMap.get(tid);
+      const repSessions = all<{ id: string; title: string | null; firstInput: string | null; turns: number }>(
+        db,
+        `SELECT s.id, s.title,
+                (SELECT input_text FROM turns WHERE session_id = s.id AND input_text IS NOT NULL ORDER BY idx LIMIT 1) AS firstInput,
+                COUNT(tn.id) AS turns
+           FROM topic_links l
+           JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
+           JOIN turns tn ON tn.session_id = s.id AND tn.started_at >= ? AND tn.started_at < ?
+          WHERE l.topic_id = ?${scopeClause}
+          GROUP BY s.id
+          ORDER BY turns DESC, MAX(tn.started_at) DESC
+          LIMIT 2`,
+        fromMs,
+        toMs,
+        tid,
+        ...scopeParam,
+      );
+
+      lines.push(
+        `- **[${status}] ${t.name ?? tid}** — ${fmtDur(t.focusTimeMs)} (${t.focusShare}%) | AI ${fmtDur(t.agentTimeMs)} | ${t.turns}t`,
+      );
+      if (prog?.summary) {
+        lines.push(`  - ${isEn ? 'Summary' : '进展'}：${cleanSnippet(prog.summary, 140)}`);
+      }
+      if (prog?.milestones && prog.milestones.length > 0) {
+        const msStr = prog.milestones
+          .slice(0, 3)
+          .map((m) => `${m.date ? `${m.date} ` : ''}${cleanSnippet(m.title, 40)}`)
+          .join('；');
+        lines.push(`  - ${isEn ? 'Milestones' : '里程碑'}：${msStr}`);
+      }
+      if (repSessions.length > 0) {
+        const refs = repSessions
+          .map((s) => `\`${s.id}\` (${cleanSnippet(s.title ?? s.firstInput, 42) || s.id})`)
+          .join(', ');
+        lines.push(`  - ${isEn ? 'Representative sessions' : '代表会话'}：${refs}`);
+      }
+    }
+  } else {
+    const topRepos = st.byProject.slice(0, 10);
+    lines.push(
+      '',
+      isEn ? '### 3. Top Repositories / Projects & Representative Sessions' : '### 3. 年度 Top 仓库/项目与代表会话',
+    );
+    const repoSessionsAll = all<{
+      id: string;
+      title: string | null;
+      repoUrl: string | null;
+      cwd: string | null;
+      firstInput: string | null;
+      turns: number;
+    }>(
+      db,
+      `SELECT s.id, s.title, s.repo_url AS repoUrl, s.cwd,
+              (SELECT input_text FROM turns WHERE session_id = s.id AND input_text IS NOT NULL ORDER BY idx LIMIT 1) AS firstInput,
+              COUNT(tn.id) AS turns
+         FROM sessions s
+         JOIN turns tn ON tn.session_id = s.id AND tn.started_at >= ? AND tn.started_at < ?
+        WHERE s.kind = 'main' AND s.ignored = 0${scopeClause}
+        GROUP BY s.id
+        ORDER BY turns DESC, MAX(tn.started_at) DESC
+        LIMIT 80`,
+      fromMs,
+      toMs,
+      ...scopeParam,
+    );
+
+    const byProjectSessions = new Map<string, { id: string; label: string }[]>();
+    for (const s of repoSessionsAll) {
+      const canon = canonicalRepo(s.repoUrl, s.cwd);
+      const projKey = canon ? canon.raw : '(unknown)';
+      const arr = byProjectSessions.get(projKey) ?? [];
+      if (arr.length < 2) {
+        arr.push({ id: s.id, label: cleanSnippet(s.title ?? s.firstInput, 42) || s.id });
+        byProjectSessions.set(projKey, arr);
+      }
+    }
+
+    for (const p of topRepos) {
+      const label = p.project === '(unknown)' ? (isEn ? 'General workspace' : '通用会话') : p.project;
+      const reps = byProjectSessions.get(p.project) ?? [];
+      const refStr = reps.length > 0 ? ` · ${reps.map((r) => `\`${r.id}\` (${r.label})`).join(', ')}` : '';
+      lines.push(
+        `- **${label}** — ${fmtDur(p.focusTimeMs)} (${p.focusShare}%) | AI ${fmtDur(p.agentTimeMs)} | ${p.sessions} sessions${refStr}`,
+      );
+    }
+  }
+
+  // 4. AI Partner Breakdown
+  lines.push('', isEn ? '### 4. AI Partner Share' : '### 4. 全年 AI 搭档占比');
+  if (summary.agentBreakdown.length === 0) {
+    lines.push(isEn ? '- No agent activity recorded.' : '- 暂无 AI 搭档记录。');
+  } else {
+    for (const a of summary.agentBreakdown) {
+      lines.push(
+        `- ${a.agent}: ${a.share}% (${a.sessions} ${isEn ? 'sessions' : '场对话'}, ${fmtDur(a.focusTimeMs)})`,
+      );
+    }
+  }
+
+  let markdown = lines.join('\n');
+  if (markdown.length > MAX_BRIEFING_CHARS) {
+    markdown = `${markdown.slice(0, MAX_BRIEFING_CHARS - 40)}\n…(briefing clipped to budget)`;
+  }
+
+  return { year, periodStart, periodEnd, fromMs, toMs, markdown };
 }

@@ -324,7 +324,7 @@ export function App() {
   const loadShellData = useCallback(async () => {
     try {
       const [topicRes, plugRes, unclassRes, runnersRes] = await Promise.all([
-        api.topics(workScope),
+        api.topics(workScope, { lite: true }),
         api.plugins(),
         api.unclassified({ days: 7, limit: 1 }),
         api.runners(),

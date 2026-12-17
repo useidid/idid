@@ -15,11 +15,23 @@ interface ReportsPageProps {
   onToast: (msg: string) => void;
 }
 
+function isFullCalendarYearRange(report: InsightItem): number | null {
+  const startYmd = formatLocalDate(report.periodStart);
+  const endYmd = formatLocalDate(report.periodEnd);
+  if (!startYmd.endsWith('-01-01') || !endYmd.endsWith('-01-01')) return null;
+  const sy = Number(startYmd.slice(0, 4));
+  const ey = Number(endYmd.slice(0, 4));
+  return Number.isInteger(sy) && ey === sy + 1 ? sy : null;
+}
+
 function classifyReportDisplayKind(
   report: InsightItem,
   bi: (zh: string, en: string) => string,
 ): { short: string; full: string } {
   const days = Math.max(1, Math.round((report.periodEnd - report.periodStart) / 86_400_000));
+  if (report.kind === 'yearly' || days > 180 || isFullCalendarYearRange(report) !== null) {
+    return { short: bi('年报', 'Annual'), full: bi('年报', 'Annual Report') };
+  }
   if (days <= 1) return { short: bi('日报', 'Daily'), full: bi('日报', 'Daily Report') };
   if (days === 7) return { short: bi('周报', 'Weekly'), full: bi('周报', 'Weekly Report') };
   const startDate = new Date(report.periodStart);
@@ -62,7 +74,7 @@ export function ReportsPage({
       .then((res) => {
         if (seq !== reqSeqRef.current) return;
         const filtered = res.insights.filter(
-          (i) => i.kind === 'daily' || i.kind === 'weekly' || i.kind === 'monthly',
+          (i) => i.kind === 'daily' || i.kind === 'weekly' || i.kind === 'monthly' || i.kind === 'yearly',
         );
         setReports(filtered);
         setSelectedId((prev) =>
@@ -112,6 +124,8 @@ export function ReportsPage({
   };
 
   const formatRangeShort = (r: InsightItem): string => {
+    const fullYear = isFullCalendarYearRange(r);
+    if (fullYear !== null) return bi(`${fullYear} 年`, `${fullYear}`);
     const startYmd = formatLocalDate(r.periodStart);
     const endYmd = formatLocalDate(Math.max(r.periodStart, r.periodEnd - 1));
     if (startYmd === endYmd) return fmtMonthDay(r.periodStart);
@@ -223,8 +237,8 @@ export function ReportsPage({
           <div style={{ fontSize: 15, fontWeight: 500 }}>{bi('还没有生成报告', 'No reports yet')}</div>
           <div style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.65 }}>
             {bi(
-              '支持日报、周报、月报或任意自定义日期区间，基于真实统计与对话记录一键生成带原话出处的报告草稿，支持在线编辑与纯文本复制。',
-              'Generate daily, weekly, monthly, or custom-range reports grounded in your real session stats and quotes, with inline editing and plain-text copy.',
+              '支持日报、周报、月报、年报或任意自定义日期区间，基于真实统计与对话记录一键生成带原话出处的报告草稿，支持在线编辑与纯文本复制。',
+              'Generate daily, weekly, monthly, annual, or custom-range reports grounded in your real session stats and quotes, with inline editing and plain-text copy.',
             )}
           </div>
           <div>

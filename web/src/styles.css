@@ -2162,6 +2162,85 @@ button {
   line-height: 1;
 }
 
+/* ================= SHARE CARD SPLIT-PANE (LAYOUT B) ================= */
+.share-split-sheet {
+  width: 100%;
+  max-width: 740px;
+  max-height: 90vh;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 252px;
+  overflow: hidden;
+  border-radius: 13px;
+  background: var(--canvas);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--float-shadow);
+}
+.share-split-stage {
+  background: var(--subtle);
+  padding: 26px 24px;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+.share-split-panel {
+  border-left: 1px solid var(--line);
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-y: auto;
+}
+.share-style-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.share-style-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  text-align: left;
+  min-width: 0;
+}
+.share-style-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.share-style-btn.on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--ink);
+}
+@media (max-width: 719px) {
+  .share-split-sheet {
+    max-width: 480px;
+    grid-template-columns: 1fr;
+    max-height: 92vh;
+    overflow-y: auto;
+  }
+  .share-split-stage {
+    padding: 18px 16px;
+    overflow-y: visible;
+  }
+  .share-split-panel {
+    border-left: none;
+    border-top: 1px solid var(--line);
+    overflow-y: visible;
+  }
+}
+
 /* ================= SCROLLBAR ================= */
 .thin-scroll::-webkit-scrollbar {
   width: 6px;

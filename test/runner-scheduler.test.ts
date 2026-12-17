@@ -9,14 +9,17 @@ import type { ChildProcess } from 'node:child_process';
 import { parseConfig, saveConfig } from '../src/config.ts';
 import { installSkills, listPlugins } from '../src/core/plugins.ts';
 import {
+  buildAutoClassifyBatchBriefing,
   detectCliRunners,
   formatMcpToolPhase,
   hasEmbeddedAgyEffort,
   listOtherCodexMcpServers,
+  MAX_AUTO_CLASSIFY_BATCH_BRIEFING_CHARS,
   parseAgyModelsOutput,
   parseCliStreamEvent,
   parseOpenCodeModelsOutput,
   parsePiModelsOutput,
+  resolveJobDisplayName,
 } from '../src/core/runner.ts';
 import {
   countDirtySessions,
@@ -2320,4 +2323,566 @@ test('codex runner reads user config.toml, omits --ignore-user-config, sets appr
   assert.equal(args.includes('mcp_servers.idid.enabled=false'), false);
   assert.ok(args.includes('mcp_servers.idid.enabled=true'));
   assert.ok(args.some((a) => a.startsWith('mcp_servers.idid.command=')));
+});
+
+test('auto-classify deterministic batching: >10 batches without cap, strict slice ordering in continuous & single modes, concurrent sync isolation, partial-skip completion, and tiny-progress breaker', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-det-batch-'));
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nClassify pending sessions.\n');
+
+  const detectedStub = [
+    {
+      id: 'codex' as const,
+      name: 'Codex CLI',
+      installed: true,
+      path: '/usr/bin/codex',
+      status: 'installed' as const,
+      statusNote: '已安装',
+      loginCommand: 'codex login',
+      defaultModel: 'gpt-5.3-codex',
+      defaultModelLabel: 'gpt-5.3-codex',
+      defaultEffort: 'medium',
+      effortSupported: true,
+      allowCustomModel: true,
+    },
+  ];
+
+  const topic = upsertTopic(db, { name: 'DeterministicBatchTopic', parentId: null, source: 'model' });
+  const promptsByCall: string[] = [];
+  let spawnCount = 0;
+  let modeHandler: (promptText: string, callNum: number) => void = () => {};
+
+  const extractPromptSessionIds = (promptText: string): string[] => {
+    const out: string[] = [];
+    for (const m of promptText.matchAll(/^\d+\.\s+`([^`]+)`/gm)) {
+      if (m[1]) out.push(m[1]);
+    }
+    return out;
+  };
+
+  const mockSpawn = (() => {
+    spawnCount += 1;
+    const callNum = spawnCount;
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    let stdinBuf = '';
+    stdin.on('data', (chunk: Buffer | string) => {
+      stdinBuf += String(chunk);
+    });
+    stdin.on('end', () => {
+      promptsByCall.push(stdinBuf);
+      setTimeout(() => {
+        modeHandler(stdinBuf, callNum);
+        stdout.end();
+        stderr.end();
+        proc.emit('close', 0);
+      }, 5);
+    });
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: { spawnFn: mockSpawn, detectFn: () => detectedStub },
+  });
+  const port = await listenOnSafePort(server);
+  const base = `http://127.0.0.1:${port}`;
+
+  t.after(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const baseMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+
+  // 1. >10 batches: 24 sessions with batchSize=2 -> runs all 12 batches (1/12..12/12), never capped at 10, estimatedBatches stays 12
+  const ids24: string[] = [];
+  for (let i = 1; i <= 24; i += 1) {
+    // Newer sessions have larger i so descending lastActiveAt order is deterministic
+    ids24.push(seedSession(db, `big-${String(i).padStart(2, '0')}`, baseMs + i * 60_000, 'https://github.com/demo/app'));
+  }
+  const expectedDesc24 = [...ids24].reverse();
+  assert.deepEqual(pendingAutoClassifyIds(db), expectedDesc24, 'pendingAutoClassifyIds must be sorted by lastActiveAt DESC');
+
+  spawnCount = 0;
+  promptsByCall.length = 0;
+  const observedEstimated12 = new Set<number>();
+  modeHandler = (promptText) => {
+    const sids = extractPromptSessionIds(promptText);
+    assert.equal(sids.length, 2, 'Each batch prompt must embed exactly 2 sessions');
+    setTopicLinks(db, {
+      sessions: sids.map((sessionId) => ({ sessionId, links: [{ topicId: topic.id, reason: 'batch' }] })),
+      source: 'model',
+      engine: 'mcp:external',
+    });
+  };
+  const res12 = await (
+    await fetch(`${base}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+    })
+  ).json();
+  observedEstimated12.add(res12.job.estimatedBatches);
+  const sse12 = await (await fetch(`${base}/api/jobs/${res12.job.id}/events`)).text();
+  for (const line of sse12.split('\n')) {
+    if (line.startsWith('data: ')) {
+      const parsed = JSON.parse(line.slice(6)) as { estimatedBatches?: number };
+      if (parsed.estimatedBatches !== undefined) observedEstimated12.add(parsed.estimatedBatches);
+    }
+  }
+  const job12 = (await (await fetch(`${base}/api/jobs/${res12.job.id}`)).json()).job;
+  assert.equal(spawnCount, 12, 'Must run all 12 batches without hardcoded 10-batch cap');
+  assert.deepEqual([...observedEstimated12], [12], 'estimatedBatches must stay fixed at 12 throughout');
+  assert.equal(job12.batchIndex, 12);
+  assert.equal(job12.status, 'completed');
+  assert.equal(job12.processedCount, 24);
+  assert.equal(job12.remainingCount, 0);
+  // Every batch prompt got its exact non-overlapping slice in descending order
+  for (let b = 0; b < 12; b += 1) {
+    assert.deepEqual(
+      extractPromptSessionIds(promptsByCall[b]!),
+      expectedDesc24.slice(b * 2, b * 2 + 2),
+      `Batch ${b + 1} must receive only its exact deterministic slice`,
+    );
+    assert.ok(promptsByCall[b]!.includes('不要调用 overview'));
+  }
+
+  // 2. Single mode also pre-packs only slice 1 in lastActiveAt DESC order (and preserves updated_pool open sessions)
+  const singleIds: string[] = [];
+  for (let i = 1; i <= 5; i += 1) {
+    singleIds.push(seedSession(db, `single-${i}`, baseMs + 10_000_000 + i * 60_000, 'https://github.com/demo/app'));
+  }
+  // Seed an open session that was previously classified and then updated (enters updated_pool, not stale_pool)
+  const updatedOpenId = seed(db, 'single-updated-open', [
+    turn('suo-t1', 0, 10, { startedAt: baseMs + 20_000_000, endedAt: baseMs + 20_010_000 }),
+  ]);
+  setTopicLinks(db, {
+    sessions: [{ sessionId: updatedOpenId, links: [{ topicId: topic.id }] }],
+    source: 'model',
+    engine: 'mcp:external',
+  });
+  db.prepare(`UPDATE runs SET created_at = ? WHERE session_id = ?`).run(baseMs + 20_050_000, updatedOpenId);
+  // Add a newer open turn after the review run so updated_pool catches it (while staying in the past vs Date.now())
+  seed(
+    db,
+    'single-updated-open',
+    [
+      turn('suo-t1', 0, 10, { startedAt: baseMs + 20_000_000, endedAt: baseMs + 20_010_000 }),
+      turn('suo-t2', 1, 20, {
+        startedAt: baseMs + 25_000_000,
+        endedAt: null,
+        status: 'open',
+        conclusionText: null,
+        inputText: 'Continue investigating retry loop',
+      }),
+    ],
+    {
+      host: 'mac',
+      repoUrl: 'https://github.com/demo/app',
+      title: 'Updated open session',
+    },
+  );
+  spawnCount = 0;
+  promptsByCall.length = 0;
+  modeHandler = (promptText) => {
+    const sids = extractPromptSessionIds(promptText);
+    setTopicLinks(db, {
+      sessions: sids.map((sessionId) => ({ sessionId, links: [{ topicId: topic.id }] })),
+      source: 'model',
+      engine: 'mcp:external',
+    });
+  };
+  const resSingle = await (
+    await fetch(`${base}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'codex', mode: 'single', batchSize: 2 }),
+    })
+  ).json();
+  await (await fetch(`${base}/api/jobs/${resSingle.job.id}/events`)).text();
+  const jobSingle = (await (await fetch(`${base}/api/jobs/${resSingle.job.id}`)).json()).job;
+  assert.equal(spawnCount, 1);
+  assert.equal(jobSingle.status, 'completed');
+  assert.deepEqual(
+    extractPromptSessionIds(promptsByCall[0]!),
+    [updatedOpenId, singleIds[4]!],
+    'Single mode must pre-pack the 2 newest pending sessions including updated_pool open sessions',
+  );
+  // Clean up remaining 4 single-* sessions before next case
+  setTopicLinks(db, {
+    sessions: singleIds.slice(0, 4).map((sessionId) => ({ sessionId, links: [] })),
+    source: 'model',
+    engine: 'mcp:external',
+  });
+
+  // 3. Concurrent sync inserting new sessions mid-run does not change fixed batch count or slice 2 contents
+  const syncOrig: string[] = [];
+  for (let i = 1; i <= 4; i += 1) {
+    syncOrig.push(seedSession(db, `sync-orig-${i}`, baseMs + 30_000_000 + i * 60_000, 'https://github.com/demo/app'));
+  }
+  const syncDesc = [...syncOrig].reverse();
+  const newlySyncedIds: string[] = [];
+  spawnCount = 0;
+  promptsByCall.length = 0;
+  modeHandler = (promptText, callNum) => {
+    if (callNum === 1) {
+      for (let k = 1; k <= 6; k += 1) {
+        newlySyncedIds.push(
+          seedSession(db, `sync-mid-${k}`, baseMs + 40_000_000 + k * 60_000, 'https://github.com/demo/app'),
+        );
+      }
+    }
+    const sids = extractPromptSessionIds(promptText);
+    setTopicLinks(db, {
+      sessions: sids.map((sessionId) => ({ sessionId, links: [{ topicId: topic.id }] })),
+      source: 'model',
+      engine: 'mcp:external',
+    });
+  };
+  const resSync = await (
+    await fetch(`${base}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 2 }),
+    })
+  ).json();
+  await (await fetch(`${base}/api/jobs/${resSync.job.id}/events`)).text();
+  const jobSync = (await (await fetch(`${base}/api/jobs/${resSync.job.id}`)).json()).job;
+  assert.equal(spawnCount, 2);
+  assert.equal(jobSync.estimatedBatches, 2);
+  assert.equal(jobSync.status, 'completed');
+  assert.equal(jobSync.processedCount, 4);
+  assert.equal(jobSync.remainingCount, 0);
+  assert.deepEqual(extractPromptSessionIds(promptsByCall[1]!), syncDesc.slice(2, 4));
+  // Mark newly synced sessions reviewed before next case
+  setTopicLinks(db, {
+    sessions: newlySyncedIds.map((sessionId) => ({ sessionId, links: [] })),
+    source: 'model',
+    engine: 'mcp:external',
+  });
+
+  // 4. Partial skip above threshold: 8 sessions in 2 batches of 4; batch 1 skips 1, batch 2 finishes all 4 -> completes cleanly without inflating estimatedBatches
+  for (let i = 1; i <= 8; i += 1) {
+    seedSession(db, `partial-${i}`, baseMs + 50_000_000 + i * 60_000, 'https://github.com/demo/app');
+  }
+  spawnCount = 0;
+  promptsByCall.length = 0;
+  const observedPartialEstimated = new Set<number>();
+  modeHandler = (promptText, callNum) => {
+    const sids = extractPromptSessionIds(promptText);
+    const toProcess = callNum === 1 ? sids.slice(0, 3) : sids;
+    setTopicLinks(db, {
+      sessions: toProcess.map((sessionId) => ({ sessionId, links: [{ topicId: topic.id }] })),
+      source: 'model',
+      engine: 'mcp:external',
+    });
+  };
+  const resPartial = await (
+    await fetch(`${base}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 4 }),
+    })
+  ).json();
+  observedPartialEstimated.add(resPartial.job.estimatedBatches);
+  const ssePartial = await (await fetch(`${base}/api/jobs/${resPartial.job.id}/events`)).text();
+  for (const line of ssePartial.split('\n')) {
+    if (line.startsWith('data: ')) {
+      const parsed = JSON.parse(line.slice(6)) as { estimatedBatches?: number };
+      if (parsed.estimatedBatches !== undefined) observedPartialEstimated.add(parsed.estimatedBatches);
+    }
+  }
+  const jobPartial = (await (await fetch(`${base}/api/jobs/${resPartial.job.id}`)).json()).job;
+  assert.equal(spawnCount, 2, 'Must finish after the 2 fixed batches even when batch 1 skipped 1 item');
+  assert.deepEqual([...observedPartialEstimated], [2], 'estimatedBatches must never inflate from 2 to 3');
+  assert.equal(jobPartial.status, 'completed');
+  assert.equal(jobPartial.processedCount, 7);
+  assert.equal(jobPartial.remainingCount, 1);
+  assert.ok(jobPartial.phase.includes('另有 1 条留待下次整理'));
+  // Clean up the 1 skipped session
+  for (const leftover of pendingAutoClassifyIds(db)) {
+    setTopicLinks(db, { sessions: [{ sessionId: leftover, links: [] }], source: 'model', engine: 'mcp:external' });
+  }
+
+  // 5. Tiny progress circuit breaker on multi-batch (>=10 per batch, <3 processed) stops immediately
+  for (let i = 1; i <= 24; i += 1) {
+    seedSession(db, `breaker-${String(i).padStart(2, '0')}`, baseMs + 60_000_000 + i * 60_000, 'https://github.com/demo/app');
+  }
+  spawnCount = 0;
+  promptsByCall.length = 0;
+  modeHandler = (promptText) => {
+    const sids = extractPromptSessionIds(promptText);
+    assert.equal(sids.length, 12);
+    // Process only 2 out of 12 (< minMeaningfulProgress of 3)
+    setTopicLinks(db, {
+      sessions: sids.slice(0, 2).map((sessionId) => ({ sessionId, links: [{ topicId: topic.id }] })),
+      source: 'model',
+      engine: 'mcp:external',
+    });
+  };
+  const resTiny = await (
+    await fetch(`${base}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'codex', mode: 'continuous', batchSize: 12 }),
+    })
+  ).json();
+  await (await fetch(`${base}/api/jobs/${resTiny.job.id}/events`)).text();
+  const jobTiny = (await (await fetch(`${base}/api/jobs/${resTiny.job.id}`)).json()).job;
+  assert.equal(spawnCount, 1, 'Tiny progress (<3 on batchSize=12) must trip circuit breaker after batch 1');
+  assert.equal(jobTiny.status, 'stopped');
+  assert.ok(jobTiny.phase.includes('推进过慢'));
+  assert.equal(jobTiny.remainingCount, 22);
+});
+
+test('buildAutoClassifyBatchBriefing strips wrapper metadata, preserves all 45 sessionIds, attaches workScope, and stays safely under Windows 32KB argv limit', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-briefing-cap-'));
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  const skillsDir = join(dir, 'skills');
+  mkdirSync(join(skillsDir, 'auto-classify'), { recursive: true });
+  writeFileSync(join(skillsDir, 'auto-classify', 'SKILL.md'), '---\nname: auto-classify\n---\nClassify these sessions.\n');
+
+  const metaNoise = `<ADDITIONAL_METADATA>\n${'workspace-context=demo-project-long-metadata-payload '.repeat(35)}\n</ADDITIONAL_METADATA>\n`;
+  const baseMs = Date.UTC(2026, 7, 1, 8, 0, 0);
+  const ids45: string[] = [];
+  for (let i = 1; i <= 45; i += 1) {
+    const slug = `verbose-${String(i).padStart(2, '0')}`;
+    const id = seed(
+      db,
+      slug,
+      [
+        turn(`${slug}-t1`, 0, 60, {
+          startedAt: baseMs + i * 60_000,
+          endedAt: baseMs + i * 60_000 + 30_000,
+          inputText: `${metaNoise}<USER_REQUEST>Fix latency spike #${i} when processing concurrent batch workers ${'detail '.repeat(60)}</USER_REQUEST>`,
+          conclusionText: `Resolved worker queue contention #${i} and added regression coverage ${'summary '.repeat(60)}`,
+        }),
+        turn(`${slug}-t2`, 1, 60, {
+          startedAt: baseMs + i * 60_000 + 40_000,
+          endedAt: baseMs + i * 60_000 + 55_000,
+          inputText: `${metaNoise}<USER_REQUEST>Also check timeout threshold #${i} across retries ${'extra '.repeat(50)}</USER_REQUEST>`,
+          conclusionText: `Verified timeout guard #${i} across all retry paths ${'verified '.repeat(50)}`,
+        }),
+      ],
+      {
+        host: 'macbook-pro',
+        cwd: `/work/demo/service-module-${i}/packages/core-engine`,
+        repoUrl: `https://github.com/demo/very-long-repository-name-for-batch-budget-${i}`,
+        title: `Investigate distributed retry pipeline and batch telemetry regression case #${i} in production`,
+      },
+    );
+    ids45.push(id);
+  }
+
+  const briefing = buildAutoClassifyBatchBriefing(db, {
+    sessionIds: ids45,
+    timezone: 'UTC',
+    scopeConfig: { enabled: true, defaultScope: 'work', rules: [] },
+    lang: 'en',
+  });
+  assert.equal(briefing.count, 45);
+  assert.ok(
+    briefing.markdown.length <= MAX_AUTO_CLASSIFY_BATCH_BRIEFING_CHARS,
+    `Briefing length ${briefing.markdown.length} exceeded ceiling ${MAX_AUTO_CLASSIFY_BATCH_BRIEFING_CHARS}`,
+  );
+  assert.equal(briefing.markdown.includes('<ADDITIONAL_METADATA>'), false, 'Must strip <ADDITIONAL_METADATA> blocks');
+  assert.equal(briefing.markdown.includes('<USER_REQUEST>'), false, 'Must strip <USER_REQUEST> wrapper tags');
+  assert.ok(briefing.markdown.includes('scope=work'), 'Must include resolved workScope when enabled');
+  for (const sid of ids45) {
+    assert.ok(briefing.markdown.includes(`\`${sid}\``), `Missing sessionId ${sid} in compacted briefing`);
+  }
+
+  // Also verify actual `agy -p <prompt>` argv length stays well below Windows CreateProcess 32KB ceiling
+  let capturedPromptArg = '';
+  const agyDetected = [
+    {
+      id: 'agy' as const,
+      name: 'Antigravity CLI',
+      installed: true,
+      path: '/usr/bin/agy',
+      status: 'installed' as const,
+      statusNote: '已安装',
+      loginCommand: 'agy login',
+      defaultModel: 'gemini-4-neon-medium',
+      defaultModelLabel: 'Gemini 4 Neon (Medium)',
+      defaultEffort: 'medium',
+      effortSupported: true,
+      allowCustomModel: true,
+    },
+  ];
+  const mockSpawn = ((_cmd: string, args: string[]) => {
+    const pIdx = args.indexOf('-p');
+    capturedPromptArg = pIdx >= 0 ? (args[pIdx + 1] ?? '') : '';
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+    setTimeout(() => {
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 5);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: { spawnFn: mockSpawn, detectFn: () => agyDetected },
+  });
+  const port = await listenOnSafePort(server);
+  t.after(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const res = await (
+    await fetch(`http://127.0.0.1:${port}/api/plugins/auto-classify/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli: 'agy', mode: 'single', batchSize: 45 }),
+    })
+  ).json();
+  await (await fetch(`http://127.0.0.1:${port}/api/jobs/${res.job.id}/events`)).text();
+
+  assert.ok(capturedPromptArg.length > 0, 'Expected agy -p prompt arg to be populated');
+  assert.ok(
+    capturedPromptArg.length < 24_000,
+    `Full agy -p prompt length ${capturedPromptArg.length} must stay safely below Windows 32KB argv limit`,
+  );
+  for (const sid of ids45) {
+    assert.ok(capturedPromptArg.includes(`\`${sid}\``), `Missing sessionId ${sid} in agy -p prompt`);
+  }
+});
+
+test('resolveJobDisplayName and JobManager.start expose friendly localized pluginName while keeping pluginId slug', async (t) => {
+  assert.equal(resolveJobDisplayName('weekly-report', 'weekly-report', { from: '2026-01-01', to: '2026-12-31' }), '生成年报');
+  assert.equal(
+    resolveJobDisplayName('weekly-report', 'weekly-report', { from: '2026-01-01', to: '2026-12-31', lang: 'en' }),
+    'Annual Report',
+  );
+  assert.equal(resolveJobDisplayName('weekly-report', 'weekly-report', { from: '2026-05-04', to: '2026-05-11' }), '生成周报');
+  assert.equal(resolveJobDisplayName('weekly-report', 'weekly-report', { from: '2026-05-01', to: '2026-06-01' }), '生成月报');
+  assert.equal(resolveJobDisplayName('weekly-report', 'weekly-report', { from: '2026-05-04', to: '2026-05-05' }), '生成日报');
+  assert.equal(resolveJobDisplayName('auto-classify', 'auto-classify'), '归类新对话');
+  assert.equal(resolveJobDisplayName('auto-classify', 'auto-classify', { lang: 'en' }), 'Classify New');
+  assert.equal(resolveJobDisplayName('topic-consolidate', 'topic-consolidate'), '整理全部事情');
+  assert.equal(resolveJobDisplayName('topic-progress', 'topic-progress', { topicName: 'API 改造' }), '更新「API 改造」进展');
+  assert.equal(
+    resolveJobDisplayName('topic-progress', 'topic-progress', { topicName: 'API', lang: 'en' }),
+    'Refresh "API"',
+  );
+  assert.equal(resolveJobDisplayName('topic-progress', 'topic-progress'), '更新事情进展');
+  assert.equal(resolveJobDisplayName('self-mirror', 'self-mirror'), '协作习惯复盘');
+  assert.equal(resolveJobDisplayName('insight-double-loop', 'insight-double-loop'), '复盘习惯与规则');
+  assert.equal(resolveJobDisplayName('insight-drucker', 'insight-drucker'), '复盘时间与投入');
+  assert.equal(resolveJobDisplayName('insight-munger', 'insight-munger'), '复盘决策与取舍');
+  assert.equal(resolveJobDisplayName('insight-aar', 'insight-aar'), '复盘卡点与作息');
+  assert.equal(resolveJobDisplayName('idid', 'idid'), '通用回顾助手');
+  assert.equal(resolveJobDisplayName('custom-plugin', 'My Custom Skill'), 'My Custom Skill');
+
+  const dir = mkdtempSync(join(tmpdir(), 'idid-job-display-name-'));
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  const skillsDir = join(dir, 'skills');
+  for (const slug of ['weekly-report', 'auto-classify']) {
+    mkdirSync(join(skillsDir, slug), { recursive: true });
+    writeFileSync(join(skillsDir, slug, 'SKILL.md'), `---\nname: ${slug}\n---\nRun ${slug}.\n`);
+  }
+
+  const detectedStub = [
+    {
+      id: 'codex' as const,
+      name: 'Codex CLI',
+      installed: true,
+      path: '/usr/bin/codex',
+      status: 'installed' as const,
+      statusNote: '已安装',
+      loginCommand: 'codex login',
+      defaultModel: 'gpt-5.3-codex',
+      defaultModelLabel: 'gpt-5.3-codex',
+      defaultEffort: 'medium',
+      effortSupported: true,
+      allowCustomModel: true,
+    },
+  ];
+  const mockSpawn = (() => {
+    const proc = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true });
+    setTimeout(() => {
+      stdout.end();
+      stderr.end();
+      proc.emit('close', 0);
+    }, 5);
+    return proc;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const { server } = createHttpServer({
+    db,
+    dbPath,
+    configPath: join(dir, 'config.json'),
+    skillsDir,
+    runnerOptions: { spawnFn: mockSpawn, detectFn: () => detectedStub },
+  });
+  const port = await listenOnSafePort(server);
+  const base = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const runJob = async (pluginId: string, body: Record<string, unknown>) => {
+    const res = await (
+      await fetch(`${base}/api/plugins/${pluginId}/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cli: 'codex', ...body }),
+      })
+    ).json();
+    await (await fetch(`${base}/api/jobs/${res.job.id}/events`)).text();
+    return (await (await fetch(`${base}/api/jobs/${res.job.id}`)).json()).job as {
+      pluginId: string;
+      pluginName: string;
+      phase: string;
+      summary: { message: string } | null;
+    };
+  };
+
+  const annualZh = await runJob('weekly-report', { from: '2026-01-01', to: '2026-12-31' });
+  assert.equal(annualZh.pluginId, 'weekly-report');
+  assert.equal(annualZh.pluginName, '生成年报');
+  assert.ok(annualZh.phase.includes('生成年报'));
+  assert.ok(annualZh.summary?.message.includes('生成年报'));
+
+  const annualEn = await runJob('weekly-report', { from: '2026-01-01', to: '2026-12-31', lang: 'en' });
+  assert.equal(annualEn.pluginId, 'weekly-report');
+  assert.equal(annualEn.pluginName, 'Annual Report');
+
+  const weeklyZh = await runJob('weekly-report', { from: '2026-05-04', to: '2026-05-10' });
+  assert.equal(weeklyZh.pluginId, 'weekly-report');
+  assert.equal(weeklyZh.pluginName, '生成周报');
+
+  const classifyZh = await runJob('auto-classify', {});
+  assert.equal(classifyZh.pluginId, 'auto-classify');
+  assert.equal(classifyZh.pluginName, '归类新对话');
 });

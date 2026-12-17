@@ -258,6 +258,8 @@ test('swap script builders include process wait, rollback, relaunch, and full cl
   assert.ok(macScript.includes('mv "$TARGET_APP" "$BACKUP_APP"'));
   assert.ok(macScript.includes('mv "$STAGED_APP" "$TARGET_APP"'));
   assert.ok(macScript.includes('mv "$BACKUP_APP" "$TARGET_APP"'));
+  assert.ok(macScript.includes('open "$TARGET_APP" >/dev/null 2>&1 || true'));
+  assert.equal(macScript.includes('open -n'), false);
   assert.ok(macScript.includes('rm -rf "$BACKUP_APP" "$TEMP_DIR"'));
 
   const winScript = buildWindowsPortableSwapScript({

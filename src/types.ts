@@ -179,6 +179,7 @@ export const WRITABLE_INSIGHT_KINDS = [
   'daily',
   'weekly',
   'monthly',
+  'yearly',
   'self-mirror',
   ...REFLECTION_INSIGHT_KINDS,
 ] as const;

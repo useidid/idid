@@ -17,7 +17,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { InputError } from '../errors.ts';
 import { createScopeResolver } from '../scope.ts';
 import type { ScopeFilter } from '../types.ts';
-import { buildInsightBriefing, isInsightBriefingPlugin } from './insight-briefing.ts';
+import { buildInsightBriefing, buildYearlyReportBriefing, isInsightBriefingPlugin } from './insight-briefing.ts';
 
 export interface PromptPlugin {
   id: string;
@@ -131,25 +131,30 @@ export function listPlugins(opts: {
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export type ReportPeriodKind = 'daily' | 'weekly' | 'monthly';
+export type ReportPeriodKind = 'daily' | 'weekly' | 'monthly' | 'yearly';
 
 /**
- * Resolves daily / weekly / monthly report kind from half-open [from, to) YYYY-MM-DD dates:
- * 1 day -> daily, 2..10 days -> weekly, > 10 days -> monthly.
+ * Resolves daily / weekly / monthly / yearly report kind from half-open [from, to) YYYY-MM-DD dates:
+ * <= 1 day -> daily, 2..10 days -> weekly, 11..180 days -> monthly, > 180 days or full calendar year -> yearly.
  */
 export function resolveReportKind(from?: string, to?: string): ReportPeriodKind {
   if (!from || !to) return 'weekly';
-  const parseYmdUtc = (raw: string): number | null => {
+  const parseYmd = (raw: string): { y: number; m: number; d: number; utc: number } | null => {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
     if (!m) return null;
-    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    return { y, m: mo, d, utc: Date.UTC(y, mo - 1, d) };
   };
-  const fromUtc = parseYmdUtc(from);
-  const toUtc = parseYmdUtc(to);
-  if (fromUtc === null || toUtc === null || toUtc <= fromUtc) return 'weekly';
-  const days = Math.round((toUtc - fromUtc) / 86_400_000);
+  const f = parseYmd(from);
+  const t = parseYmd(to);
+  if (!f || !t || t.utc <= f.utc) return 'weekly';
+  const isFullCalendarYear = f.m === 1 && f.d === 1 && t.m === 1 && t.d === 1 && t.y === f.y + 1;
+  const days = Math.round((t.utc - f.utc) / 86_400_000);
   if (days <= 1) return 'daily';
   if (days <= 10) return 'weekly';
+  if (isFullCalendarYear || days > 180) return 'yearly';
   return 'monthly';
 }
 
@@ -262,6 +267,22 @@ export function preparePluginRun(
       scopeConfig: params.scopeConfig,
     });
     prepackedBriefing = briefing.markdown;
+  } else if (
+    params.db &&
+    plugin.id === 'weekly-report' &&
+    resolveReportKind(params.from, params.to) === 'yearly'
+  ) {
+    const yearlyBriefing = buildYearlyReportBriefing(params.db, {
+      from: params.from,
+      to: params.to,
+      fromMs: params.fromMs,
+      toMs: params.toMs,
+      timezone: params.timezone,
+      lang: params.lang,
+      scope: activeScope,
+      scopeConfig: params.scopeConfig,
+    });
+    prepackedBriefing = yearlyBriefing.markdown;
   }
 
   const prompt = [

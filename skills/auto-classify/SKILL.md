@@ -11,7 +11,7 @@ Use the connected `idid` MCP tools to perform a **restrained, clean, undoable** 
 ## Steps
 
 1. **Inspect existing structure**: Call `list_topics` first so existing top-level domains and topic names stay consistent — never create duplicate synonym categories.
-2. **Fetch pending sessions**: Call `overview` with `only: "stale"`, `analyzer: "topics"` (plus `from` / `to` if specified). If more than 45 sessions are returned, prioritize the most recently active **40–45 sessions** in this batch.
+2. **Read pending sessions**: If a pre-packed session list for this batch is already attached below the prompt, process those exact sessions directly **without calling `overview`** to fetch or paginate. Otherwise (for example, when running manually), call `overview` with `only: "stale"`, `analyzer: "topics"`, `limit: 45` (plus `from` / `to` if specified).
 3. **Decide topic assignment**:
    - Prefer existing topics. Only call `upsert_topic` when multiple related sessions clearly form a real theme. Keep a tidy **2-level tree** (`Domain / Concrete Topic`) with short, plain names.
    - When Work/Personal separation is enabled (or `workScope` / topic `scope` is present):
@@ -20,7 +20,7 @@ Use the connected `idid` MCP tools to perform a **restrained, clean, undoable** 
      - Never assign a `personal` session into a `work` top-level domain or vice versa.
    - Leave one-off casual questions or throwaway chats unclassified — **and still include them in `link_topics` with `links: []`** (e.g. `{ sessionId, links: [] }`) so they are stamped as reviewed and never re-fetched in subsequent batches.
    - **Be extremely conservative with auto-ignore**: only pass `{ sessionId, links: [], ignore: true }` in `link_topics` for unmistakably empty/broken throwaway noise (e.g. a single 1-turn error/abort with no output, or a 10-second single-flag CLI lookup / single-word translation with zero real task value). Never ignore real work sessions or real personal chats; every auto-ignore stays undoable via `runId` and never overrides user-restored sessions.
-   - Only call `read_session(mode: "dialogue")` when title + first/last inputs in `overview` are genuinely ambiguous.
+   - Only call `read_session(mode: "dialogue")` when title + first/last inputs in the attached list or `overview` are genuinely ambiguous.
 4. **Batch-write links**: Call `link_topics` with a concise one-line `reason` for every assigned link, `links: []` for intentionally skipped one-off/casual sessions, and `links: [], ignore: true` only for confirmed empty/broken 1-turn noise. Keep `source` as default `"model"` — manual user assignments and user-restored sessions are strictly preserved.
 5. **Add concise session annotations**: For substantial multi-turn sessions, call `write_annotation` to store a 2–3 sentence `summary` (what was done and concluded) and `outcome` (`active` | `done` | `stalled`).
 6. **Maintain topic status conservatively**:

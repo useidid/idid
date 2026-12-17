@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { calendarView, topicTree } from '../src/core/web.ts';
+import type { TopicTreeNode } from '../src/core/web.ts';
 import { setTopicLinks, upsertTopic, writeAnnotation, writeInsight } from '../src/core/write.ts';
 import { openDatabase } from '../src/schema.ts';
 import { createHttpServer } from '../src/server.ts';
@@ -344,4 +346,191 @@ test('Search, Insights (append-only user edit), Plugins, Sources, Privacy PATCH,
 
   const badRes = await req('/api/unknown');
   assert.equal(badRes.status, 404);
+});
+
+test('EXPLAIN QUERY PLAN verifies human_actions CROSS JOIN uses partial time indexes and topicTree avoids full turns scan', () => {
+  const db = openDatabase(':memory:');
+  try {
+    const explainDetails = (sql: string, ...params: (string | number)[]): string =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[])
+        .map((r) => r.detail)
+        .join('\n');
+
+    const statsPlan = explainDetails(
+      `SELECT h.ts, h.turn_id AS turnId
+         FROM human_actions h
+        CROSS JOIN sessions s ON s.id = h.session_id
+         LEFT JOIN sessions p ON s.kind <> 'main' AND p.id = s.parent_id
+        WHERE h.ts >= ? AND h.ts < ?
+          AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0
+        ORDER BY h.ts`,
+      1000,
+      2000,
+    );
+    assert.match(statsPlan, /turns_human_started/, `Expected turns_human_started in stats plan:\n${statsPlan}`);
+    assert.match(statsPlan, /turns_interrupted_ended/, `Expected turns_interrupted_ended in stats plan:\n${statsPlan}`);
+    assert.doesNotMatch(statsPlan, /sessions_ignored/, `Must not drive from sessions_ignored:\n${statsPlan}`);
+
+    const focusPlan = explainDetails(
+      `SELECT h.ts, h.session_id AS sessionId
+         FROM human_actions h
+        CROSS JOIN sessions s ON s.id = h.session_id
+        WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
+        ORDER BY h.ts`,
+      1000,
+      2000,
+    );
+    assert.match(focusPlan, /turns_human_started/, `Expected turns_human_started in focus plan:\n${focusPlan}`);
+    assert.match(focusPlan, /turns_interrupted_ended/, `Expected turns_interrupted_ended in focus plan:\n${focusPlan}`);
+    assert.doesNotMatch(focusPlan, /sessions_ignored/, `Must not drive from sessions_ignored:\n${focusPlan}`);
+
+    const topicPlan = explainDetails(
+      `WITH linked AS (
+         SELECT DISTINCT l.topic_id AS topicId, s.id AS sessionId
+           FROM topic_links l
+           JOIN sessions s ON s.id = l.session_id
+          WHERE s.kind = 'main' AND s.ignored = 0
+       ),
+       linked_sessions AS (
+         SELECT DISTINCT sessionId FROM linked
+       ),
+       session_span AS (
+         SELECT t.session_id AS sessionId,
+                MIN(t.started_at) AS startedAt,
+                MAX(COALESCE(t.ended_at, t.started_at)) AS lastActiveAt
+           FROM linked_sessions ls
+          CROSS JOIN turns t ON t.session_id = ls.sessionId
+          GROUP BY t.session_id
+       )
+       SELECT lk.topicId, lk.sessionId, sp.lastActiveAt
+         FROM linked lk
+         JOIN session_span sp ON sp.sessionId = lk.sessionId`,
+    );
+    assert.match(topicPlan, /turns_session/, `Expected turns_session index lookup in topicTree plan:\n${topicPlan}`);
+    assert.doesNotMatch(topicPlan, /SCAN t\b/, `topicTree must not full-scan turns:\n${topicPlan}`);
+  } finally {
+    db.close();
+  }
+});
+
+test('topicTree includeAgentTime=false matches full tree structure, counts, and timestamps (including from/to and HTTP lite=1)', async (t) => {
+  const { db, req } = await startTestServer(t);
+
+  const parent = upsertTopic(db, { name: 'Platform', parentId: null, source: 'user' });
+  const childA = upsertTopic(db, { name: 'API', parentId: parent.id, source: 'user' });
+  const childB = upsertTopic(db, { name: 'Docs', parentId: parent.id, source: 'user' });
+  upsertTopic(db, { name: 'EmptyTopic', parentId: null, source: 'user' });
+
+  // Inside window [DAY*2, DAY*4)
+  const sIn1 = seed(db, 'tt-in-1', [turn('tt-in-1-t1', DAY * 2 + 100, DAY * 2 + 400)]);
+  const sIn2 = seed(db, 'tt-in-2', [
+    turn('tt-in-2-t1', DAY * 3 + 100, DAY * 3 + 350),
+    turn('tt-in-2-t2', DAY * 3 + 400, DAY * 3 + 700),
+  ]);
+  // Before window (lastActiveAt < DAY*2)
+  const sOld = seed(db, 'tt-old', [turn('tt-old-t1', DAY * 1 + 100, DAY * 1 + 300)]);
+  // After window (startedAt >= DAY*4)
+  const sFuture = seed(db, 'tt-future', [turn('tt-fut-t1', DAY * 5 + 100, DAY * 5 + 300)]);
+  // Ignored session inside window (must be excluded)
+  const sIgnored = seed(db, 'tt-ignored', [turn('tt-ign-t1', DAY * 2 + 500, DAY * 2 + 800)]);
+  db.prepare(`UPDATE sessions SET ignored = 1 WHERE id = ?`).run(sIgnored);
+  // Empty main session with 0 turns linked to topic (must be excluded, matching session_overview)
+  db.prepare(
+    `INSERT INTO sessions (id, agent, native_id, host, kind, ignored)
+     VALUES ('claude-code:tt-empty', 'claude-code', 'tt-empty', 'local', 'main', 0)`,
+  ).run();
+  db.prepare(
+    `INSERT INTO topic_links (id, topic_id, session_id, source, created_at)
+     VALUES ('tl-empty', ?, 'claude-code:tt-empty', 'user', ?)`,
+  ).run(childA.id, ms(DAY * 2));
+
+  setTopicLinks(db, {
+    sessions: [
+      { sessionId: sIn1, links: [{ topicId: childA.id }] },
+      { sessionId: sIn2, links: [{ topicId: childB.id }] },
+      { sessionId: sOld, links: [{ topicId: childA.id }] },
+      { sessionId: sFuture, links: [{ topicId: childB.id }] },
+      { sessionId: sIgnored, links: [{ topicId: childA.id }] },
+    ],
+    source: 'user',
+    engine: 'user:test',
+  });
+
+  const stripAgentTime = (nodes: TopicTreeNode[]): unknown[] =>
+    nodes.map((n) => ({
+      id: n.id,
+      parentId: n.parentId,
+      name: n.name,
+      depth: n.depth,
+      directSessions: n.directSessions,
+      totalSessions: n.totalSessions,
+      lastActiveAt: n.lastActiveAt,
+      children: stripAgentTime(n.children),
+    }));
+
+  // Compare with [from, to) window
+  const fullWindowed = topicTree(db, { from: ms(DAY * 2), to: ms(DAY * 4), includeAgentTime: true });
+  const liteWindowed = topicTree(db, { from: ms(DAY * 2), to: ms(DAY * 4), includeAgentTime: false });
+  assert.deepEqual(stripAgentTime(liteWindowed.roots), stripAgentTime(fullWindowed.roots));
+  assert.deepEqual(
+    liteWindowed.flat.map(({ totalAgentTimeMs: _drop, ...rest }) => rest),
+    fullWindowed.flat.map(({ totalAgentTimeMs: _drop, ...rest }) => rest),
+  );
+  const fullParent = fullWindowed.flat.find((n) => n.id === parent.id)!;
+  const liteParent = liteWindowed.flat.find((n) => n.id === parent.id)!;
+  assert.equal(fullParent.totalSessions, 2, 'Windowed parent must count only the 2 in-window non-ignored sessions with turns');
+  assert.equal(fullParent.lastActiveAt, ms(DAY * 3 + 700));
+  assert.ok(fullParent.totalAgentTimeMs > 0);
+  assert.equal(liteParent.totalAgentTimeMs, 0);
+
+  // Compare full HTTP vs lite=1 HTTP
+  const httpFull = await req('/api/topics');
+  const httpLite = await req('/api/topics?lite=1');
+  assert.equal(httpFull.status, 200);
+  assert.equal(httpLite.status, 200);
+  const fullRoots = httpFull.json!.roots as TopicTreeNode[];
+  const liteRoots = httpLite.json!.roots as TopicTreeNode[];
+  assert.deepEqual(stripAgentTime(liteRoots), stripAgentTime(fullRoots));
+  const fullApiParent = (httpFull.json!.flat as TopicTreeNode[]).find((n) => n.id === parent.id)!;
+  const liteApiParent = (httpLite.json!.flat as TopicTreeNode[]).find((n) => n.id === parent.id)!;
+  assert.equal(fullApiParent.totalSessions, 4);
+  assert.ok(fullApiParent.totalAgentTimeMs > 0);
+  assert.equal(liteApiParent.totalAgentTimeMs, 0);
+});
+
+test('calendarView allAgents counts only non-ignored main sessions that have turns, ordered by count DESC', () => {
+  const db = openDatabase(':memory:');
+  try {
+    // 3 codex, 2 claude-code, 1 antigravity
+    seed(db, 'cal-cx-1', [turn('cx1', 100, 200)], { agent: 'codex' });
+    seed(db, 'cal-cx-2', [turn('cx2', 300, 400)], { agent: 'codex' });
+    seed(db, 'cal-cx-3', [turn('cx3', 500, 600)], { agent: 'codex' });
+    seed(db, 'cal-cc-1', [turn('cc1', 100, 200)], { agent: 'claude-code' });
+    seed(db, 'cal-cc-2', [turn('cc2', 300, 400)], { agent: 'claude-code' });
+    seed(db, 'cal-ag-1', [turn('ag1', 100, 200)], { agent: 'antigravity' });
+
+    // Ignored opencode main sessions -> excluded
+    const ign1 = seed(db, 'cal-oc-1', [turn('oc1', 100, 200)], { agent: 'opencode' });
+    const ign2 = seed(db, 'cal-oc-2', [turn('oc2', 300, 400)], { agent: 'opencode' });
+    db.prepare(`UPDATE sessions SET ignored = 1 WHERE id IN (?, ?)`).run(ign1, ign2);
+
+    // Subagent-only pi session -> excluded
+    seed(db, 'cal-pi-sub', [turn('pi1', 100, 200)], { agent: 'pi', kind: 'subagent' });
+
+    // Empty dsh main session with 0 turns -> excluded (matches JOIN session_overview semantics)
+    db.prepare(
+      `INSERT INTO sessions (id, agent, native_id, host, kind, ignored)
+       VALUES ('dsh:cal-empty', 'dsh', 'cal-empty', 'local', 'main', 0)`,
+    ).run();
+
+    const cal = calendarView(db, {
+      view: 'week',
+      from: ms(0),
+      to: ms(DAY * 7),
+      timezone: 'UTC',
+    });
+    assert.deepEqual(cal.allAgents, ['codex', 'claude-code', 'antigravity']);
+  } finally {
+    db.close();
+  }
 });

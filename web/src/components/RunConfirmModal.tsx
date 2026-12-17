@@ -1,12 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, RefreshCw, X } from 'lucide-react';
-import { api, computeReportPeriodRange, formatLocalDate, startOfLocalWeekMonday } from '../api.ts';
+import { Check, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from 'lucide-react';
+import {
+  api,
+  computeReportPeriodRange,
+  computeSteppedReportRange,
+  formatLocalDate,
+  mapPresetToGranularityOffset,
+  startOfLocalWeekMonday,
+} from '../api.ts';
 import type {
   CliRunnerId,
   DetectedRunner,
   InsightRangePreset,
   ModelOption,
   PromptPlugin,
+  ReportGranularity,
   ReportPeriodPreset,
   RunBatchMode,
   RunnerJob,
@@ -246,7 +254,7 @@ export function RunConfirmModal({
   onConfirmCli,
   onConfirmCopy,
 }: RunConfirmModalProps) {
-  const { bi, pluginCopy } = useI18n();
+  const { bi, fmtMonthDay, pluginCopy } = useI18n();
   const [runners, setRunners] = useState<DetectedRunner[]>([]);
   const [loading, setLoading] = useState(false);
   const [choice, setChoice] = useState<RunnerChoice | null>(null);
@@ -258,7 +266,8 @@ export function RunConfirmModal({
   const [insightRange, setInsightRange] = useState<InsightRangePreset>('7d');
   const [insightTab, setInsightTab] = useState<InsightPluginId>('insight-double-loop');
   const [insightScope, setInsightScope] = useState<'single' | 'all'>('single');
-  const [reportPreset, setReportPreset] = useState<ReportPeriodPreset>('this_week');
+  const [reportGranularity, setReportGranularity] = useState<ReportGranularity>('week');
+  const [reportOffset, setReportOffset] = useState<number>(0);
   const [customStart, setCustomStart] = useState<string>(() =>
     formatLocalDate(startOfLocalWeekMonday(Date.now())),
   );
@@ -270,6 +279,7 @@ export function RunConfirmModal({
   const [organizeTab, setOrganizeTab] = useState<'auto-classify' | 'topic-consolidate'>('auto-classify');
   const [selectedScope, setSelectedScope] = useState<ScopeFilter>(workScope);
   const [runnerHasScopeConfig, setRunnerHasScopeConfig] = useState(hasScopeConfig);
+  const [runnerPickerOpen, setRunnerPickerOpen] = useState(false);
   const [showUninstalledRunners, setShowUninstalledRunners] = useState(false);
   const [copiedMcpInstall, setCopiedMcpInstall] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -319,7 +329,9 @@ export function RunConfirmModal({
     setInsightRange(request.initialInsightRange ?? '7d');
     setInsightTab(normalizeInsightPluginId(request.pluginId));
     setInsightScope('single');
-    setReportPreset(request.initialReportPreset ?? 'this_week');
+    const mappedReport = mapPresetToGranularityOffset(request.initialReportPreset ?? 'this_week');
+    setReportGranularity(mappedReport.granularity);
+    setReportOffset(mappedReport.offset);
     setCustomStart(formatLocalDate(startOfLocalWeekMonday(Date.now())));
     setCustomEnd(formatLocalDate(Date.now()));
     setRangeCounts(null);
@@ -328,6 +340,7 @@ export function RunConfirmModal({
     setOrganizeTab(request.pluginId === 'topic-consolidate' ? 'topic-consolidate' : 'auto-classify');
     setSelectedScope(workScope);
     setRunnerHasScopeConfig(hasScopeConfig);
+    setRunnerPickerOpen(false);
     setShowUninstalledRunners(false);
 
     const fetchers: Promise<unknown>[] = [
@@ -336,15 +349,19 @@ export function RunConfirmModal({
         setRunners(res.detected);
         if (typeof res.hasScopeConfig === 'boolean') setRunnerHasScopeConfig(res.hasScopeConfig);
         const saved = loadSavedChoice();
+        let restored = false;
         if (saved === 'copy') {
           setChoice('copy');
+          restored = true;
         } else if (saved !== null) {
           const found = res.detected.find((r) => r.id === saved);
           if (found && found.installed) {
             setChoice(saved);
             applySavedModelPref(saved);
+            restored = true;
           }
         }
+        setRunnerPickerOpen(!restored);
       }),
     ];
 
@@ -490,8 +507,14 @@ export function RunConfirmModal({
   const estimatedBatches =
     selectedCount !== null && selectedCount > BATCH_LIMIT ? Math.ceil(selectedCount / BATCH_LIMIT) : 1;
 
+  const steppedReportRange =
+    isReportModal && reportGranularity !== 'custom'
+      ? computeSteppedReportRange(reportGranularity, reportOffset)
+      : null;
   const reportRange = isReportModal
-    ? computeReportPeriodRange(reportPreset, { customStart, customEnd })
+    ? reportGranularity === 'custom'
+      ? computeReportPeriodRange('custom', { customStart, customEnd })
+      : steppedReportRange
     : null;
   const reportInvalid = Boolean(isReportModal && reportRange && !reportRange.valid);
   const reportKindLabel = reportRange
@@ -499,8 +522,49 @@ export function RunConfirmModal({
       ? bi('日报', 'Daily')
       : reportRange.kind === 'monthly'
         ? bi('月报', 'Monthly')
-        : bi('周报', 'Weekly')
+        : reportRange.kind === 'yearly'
+          ? bi('年报', 'Annual')
+          : bi('周报', 'Weekly')
     : '';
+
+  const reportStepperLabel = (() => {
+    if (!steppedReportRange || reportGranularity === 'custom') return '';
+    const EN_MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    if (reportGranularity === 'day') {
+      const prefix =
+        reportOffset === 0
+          ? bi('今天', 'Today')
+          : reportOffset === -1
+            ? bi('昨天', 'Yesterday')
+            : reportOffset === -2
+              ? bi('前天', '2 days ago')
+              : bi(`${Math.abs(reportOffset)} 天前`, `${Math.abs(reportOffset)}d ago`);
+      return `${prefix} · ${steppedReportRange.from}`;
+    }
+    if (reportGranularity === 'week') {
+      const span = `${fmtMonthDay(steppedReportRange.from)} – ${fmtMonthDay(steppedReportRange.endInclusive)}`;
+      const prefix =
+        reportOffset === 0
+          ? bi('本周', 'This week')
+          : reportOffset === -1
+            ? bi('上周', 'Last week')
+            : bi(`${Math.abs(reportOffset)} 周前`, `${Math.abs(reportOffset)}w ago`);
+      return `${prefix} · ${span}`;
+    }
+    if (reportGranularity === 'month') {
+      const monthStr = bi(
+        `${steppedReportRange.year} 年 ${steppedReportRange.month} 月`,
+        `${EN_MON[steppedReportRange.month - 1] ?? steppedReportRange.month} ${steppedReportRange.year}`,
+      );
+      if (reportOffset === 0) return `${bi('本月', 'This month')} · ${monthStr}`;
+      if (reportOffset === -1) return `${bi('上月', 'Last month')} · ${monthStr}`;
+      return monthStr;
+    }
+    const yearStr = bi(`${steppedReportRange.year} 年`, `${steppedReportRange.year}`);
+    if (reportOffset === 0) return `${bi('今年', 'This year')} · ${yearStr}`;
+    if (reportOffset === -1) return `${bi('去年', 'Last year')} · ${yearStr}`;
+    return yearStr;
+  })();
 
   const computeEffectiveRange = (): { from?: string; to?: string; label: string } => {
     if (isReportModal && reportRange) {
@@ -674,6 +738,7 @@ export function RunConfirmModal({
   const handleSelectCli = (cli: CliRunnerId) => {
     setChoice(cli);
     applySavedModelPref(cli);
+    setRunnerPickerOpen(false);
   };
 
   const handleModelSelectChange = (nextVal: string) => {
@@ -892,58 +957,42 @@ export function RunConfirmModal({
                 )}
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div
-                  className="mac-seg"
-                  style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}
-                >
-                  {(
-                    [
-                      ['today', bi('今天', 'Today')],
-                      ['yesterday', bi('昨天', 'Yesterday')],
-                      ['this_week', bi('本周', 'This Week')],
-                      ['last_week', bi('上周', 'Last Week')],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      data-report-preset={val}
-                      className={`mac-seg-btn ${reportPreset === val ? 'on' : ''}`}
-                      style={{ height: 28, padding: '0 6px' }}
-                      onClick={() => setReportPreset(val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                <div
-                  className="mac-seg"
-                  style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
-                >
-                  {(
-                    [
-                      ['this_month', bi('本月', 'This Month')],
-                      ['last_month', bi('上月', 'Last Month')],
-                      ['custom', bi('自定义', 'Custom')],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      data-report-preset={val}
-                      className={`mac-seg-btn ${reportPreset === val ? 'on' : ''}`}
-                      style={{ height: 28, padding: '0 6px' }}
-                      onClick={() => setReportPreset(val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+              {/* Single-row 5-slot granularity bar */}
+              <div
+                className="mac-seg"
+                role="tablist"
+                aria-label={bi('选择报告类型', 'Select report type')}
+                style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(5, minmax(0, 1fr))' }}
+              >
+                {(
+                  [
+                    ['day', bi('日报', 'Daily')],
+                    ['week', bi('周报', 'Weekly')],
+                    ['month', bi('月报', 'Monthly')],
+                    ['year', bi('年报', 'Annual')],
+                    ['custom', bi('自定义', 'Custom')],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    role="tab"
+                    aria-selected={reportGranularity === val}
+                    data-report-granularity={val}
+                    className={`mac-seg-btn ${reportGranularity === val ? 'on' : ''}`}
+                    style={{ height: 28, padding: '0 4px', fontSize: 12.5 }}
+                    onClick={() => {
+                      setReportGranularity(val);
+                      setReportOffset(0);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
 
-              {reportPreset === 'custom' && (
+              {/* Stepper bar for Daily / Weekly / Monthly / Annual, or custom start/end inputs */}
+              {reportGranularity === 'custom' ? (
                 <div
                   data-testid="report-custom-range"
                   style={{
@@ -981,16 +1030,66 @@ export function RunConfirmModal({
                     />
                   </label>
                 </div>
+              ) : (
+                <div
+                  data-testid="report-date-stepper"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '5px 8px',
+                    borderRadius: 8,
+                    background: 'var(--subtle)',
+                    border: '1px solid var(--line)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="report-step-prev"
+                    className="mac-icon-btn"
+                    style={{ width: 28, height: 28 }}
+                    title={bi('上一个周期', 'Previous period')}
+                    onClick={() => setReportOffset((n) => n - 1)}
+                  >
+                    <ChevronLeft size={15} strokeWidth={1.7} />
+                  </button>
+                  <span
+                    data-testid="report-stepper-label"
+                    className="num truncate"
+                    style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink)', textAlign: 'center', flex: 1 }}
+                  >
+                    {reportStepperLabel}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="report-step-next"
+                    className="mac-icon-btn"
+                    style={{ width: 28, height: 28 }}
+                    disabled={reportOffset >= 0}
+                    title={bi('下一个周期', 'Next period')}
+                    onClick={() => setReportOffset((n) => Math.min(0, n + 1))}
+                  >
+                    <ChevronRight size={15} strokeWidth={1.7} />
+                  </button>
+                </div>
               )}
 
               {reportRange.valid ? (
                 <div data-testid="report-period-summary" className="num" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
-                  {reportRange.days === 1
-                    ? bi(`${reportRange.from} · 共 1 天 · 自动归为日报`, `${reportRange.from} · 1 day · Daily report`)
-                    : bi(
-                        `${reportRange.from} 至 ${reportRange.endInclusive} · 共 ${reportRange.days} 天 · 自动归为${reportKindLabel}`,
-                        `${reportRange.from} to ${reportRange.endInclusive} · ${reportRange.days} days · ${reportKindLabel} report`,
-                      )}
+                  {reportGranularity === 'custom'
+                    ? reportRange.days === 1
+                      ? bi(`${reportRange.from} · 1 天 · 自动归为日报`, `${reportRange.from} · 1 day · Daily report`)
+                      : bi(
+                          `${reportRange.from} 至 ${reportRange.endInclusive} · ${reportRange.days} 天 · 自动归为${reportKindLabel}`,
+                          `${reportRange.from} to ${reportRange.endInclusive} · ${reportRange.days} days · ${reportKindLabel} report`,
+                        )
+                    : reportRange.days === 1
+                      ? bi(`${reportRange.from} · 1 天`, `${reportRange.from} · 1 day`)
+                      : bi(
+                          `${reportRange.from} 至 ${reportRange.endInclusive} · ${reportRange.days} 天`,
+                          `${reportRange.from} to ${reportRange.endInclusive} · ${reportRange.days} days`,
+                        )}
                 </div>
               ) : (
                 <div data-testid="report-period-error" style={{ fontSize: 12, color: 'var(--c-rose)' }}>
@@ -1143,7 +1242,10 @@ export function RunConfirmModal({
                         [
                           'continuous',
                           bi(`连续分批整理（每批 ${BATCH_LIMIT} 条，跑完所选范围）`, `Continuous batches (${BATCH_LIMIT} each, full range)`),
-                          bi(`共约 ${estimatedBatches} 批依次执行，每批完成后立即入库`, `~${estimatedBatches} batches sequentially; saves after each batch`),
+                          bi(
+                            `共 ${estimatedBatches} 批，每批完成即入库`,
+                            `${estimatedBatches} batches · saves after each`,
+                          ),
                         ],
                       ] as const
                     ).map(([modeVal, titleText, subText], idx) => {
@@ -1187,7 +1289,25 @@ export function RunConfirmModal({
           )}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>{bi('执行器', 'Runner')}</div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>{bi('执行器', 'Runner')}</div>
+              {!loading && runnerPickerOpen && choice !== null && (
+                <button
+                  type="button"
+                  onClick={() => setRunnerPickerOpen(false)}
+                  style={{
+                    fontSize: 11.5,
+                    color: 'var(--ink-3)',
+                    background: 'transparent',
+                    border: 'none',
+                    padding: '0 2px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {bi('收起 ▴', 'Hide ▴')}
+                </button>
+              )}
+            </div>
 
             {loading ? (
               <div style={{ fontSize: 13, color: 'var(--ink-3)', padding: '10px 0' }}>
@@ -1196,6 +1316,75 @@ export function RunConfirmModal({
             ) : (
               <div className="hair-all" style={{ borderRadius: 9, overflow: 'hidden', flexShrink: 0 }}>
                 {(() => {
+                  const renderMcpInstallBar = () => (
+                    <div
+                      className="hair-t"
+                      style={{
+                        padding: '8px 14px',
+                        background: 'var(--subtle)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        fontSize: 11.5,
+                        color: 'var(--ink-2)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span>{bi('桌面端还没接 MCP？终端运行：', 'MCP not connected yet? Run:')}</span>
+                        <code className="mono" style={{ fontSize: 11, color: 'var(--ink)' }}>
+                          npx -y add-mcp &quot;idid mcp&quot; -n idid -g
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="mac-btn"
+                        style={{ height: 24, fontSize: 11.5, flexShrink: 0 }}
+                        onClick={() => {
+                          void navigator.clipboard
+                            .writeText('npx -y add-mcp "idid mcp" -n idid -g')
+                            .then(() => {
+                              setCopiedMcpInstall(true);
+                              setTimeout(() => setCopiedMcpInstall(false), 1800);
+                            })
+                            .catch(() => {});
+                        }}
+                      >
+                        {copiedMcpInstall ? <Check size={11} strokeWidth={2.2} /> : <Copy size={11} strokeWidth={1.6} />}
+                        <span>{copiedMcpInstall ? bi('已复制', 'Copied') : bi('复制', 'Copy')}</span>
+                      </button>
+                    </div>
+                  );
+
+                  if (!runnerPickerOpen && (choice === 'copy' || selectedRunner !== null)) {
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="runner-collapsed-row"
+                          className="runner-row-btn"
+                          style={{ padding: '9px 12px' }}
+                          onClick={() => setRunnerPickerOpen(true)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                            {selectedRunner ? (
+                              <AgentMark agent={selectedRunner.id} size={13} />
+                            ) : (
+                              <Copy size={13} strokeWidth={1.7} style={{ color: 'var(--ink-2)', flexShrink: 0 }} />
+                            )}
+                            <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
+                              {selectedRunner ? selectedRunner.name : bi('仅复制指令', 'Copy Prompt Only')}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: 12, color: 'var(--ink-2)', flexShrink: 0 }}>
+                            {bi('切换 ▾', 'Change ▾')}
+                          </span>
+                        </button>
+                        {choice === 'copy' && renderMcpInstallBar()}
+                      </>
+                    );
+                  }
+
                   const installed = runners.filter((r) => r.installed);
                   const uninstalled = runners.filter((r) => !r.installed);
                   const renderRow = (r: DetectedRunner, idx: number, addTopBorder: boolean) => {
@@ -1266,6 +1455,7 @@ export function RunConfirmModal({
                         onClick={() => {
                           setChoice('copy');
                           if (insightScope === 'all') setInsightScope('single');
+                          setRunnerPickerOpen(false);
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
@@ -1297,45 +1487,7 @@ export function RunConfirmModal({
                         </span>
                       </button>
 
-                      {choice === 'copy' && (
-                        <div
-                          className="hair-t"
-                          style={{
-                            padding: '8px 14px',
-                            background: 'var(--subtle)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            fontSize: 11.5,
-                            color: 'var(--ink-2)',
-                          }}
-                        >
-                          <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <span>{bi('桌面端还没接 MCP？终端运行：', 'MCP not connected yet? Run:')}</span>
-                            <code className="mono" style={{ fontSize: 11, color: 'var(--ink)' }}>
-                              npx -y add-mcp &quot;idid mcp&quot; -n idid -g
-                            </code>
-                          </div>
-                          <button
-                            type="button"
-                            className="mac-btn"
-                            style={{ height: 24, fontSize: 11.5, flexShrink: 0 }}
-                            onClick={() => {
-                              void navigator.clipboard
-                                .writeText('npx -y add-mcp "idid mcp" -n idid -g')
-                                .then(() => {
-                                  setCopiedMcpInstall(true);
-                                  setTimeout(() => setCopiedMcpInstall(false), 1800);
-                                })
-                                .catch(() => {});
-                            }}
-                          >
-                            {copiedMcpInstall ? <Check size={11} strokeWidth={2.2} /> : <Copy size={11} strokeWidth={1.6} />}
-                            <span>{copiedMcpInstall ? bi('已复制', 'Copied') : bi('复制', 'Copy')}</span>
-                          </button>
-                        </div>
-                      )}
+                      {choice === 'copy' && renderMcpInstallBar()}
 
                       {uninstalled.length > 0 && (
                         <>
@@ -1472,25 +1624,6 @@ export function RunConfirmModal({
                   onChange={(e) => setCustomModel(e.target.value)}
                   autoFocus
                 />
-              )}
-
-              {showBatchModePicker && effectiveBatchMode === 'continuous' && (
-                <div
-                  className="hair-all"
-                  style={{
-                    borderRadius: 8,
-                    padding: '9px 12px',
-                    background: 'var(--subtle)',
-                    fontSize: 12,
-                    lineHeight: 1.55,
-                    color: 'var(--ink-2)',
-                  }}
-                >
-                  {bi(
-                    `预计分 ${estimatedBatches} 批依次调用 ${selectedRunner.name}（${effectiveModelBtnText}），每批完成后立即入库，运行中可随时停止。`,
-                    `Estimated ${estimatedBatches} sequential batches via ${selectedRunner.name} (${effectiveModelBtnText}). Results save after each batch; stop anytime.`,
-                  )}
-                </div>
               )}
             </div>
           )}

@@ -38,6 +38,7 @@ import { ServerScheduler } from './core/scheduler.ts';
 import { UpdateManager, readPackageVersion } from './core/updater.ts';
 import type { UpdateManagerOptions } from './core/updater.ts';
 import {
+  annualHighlights,
   calendarView,
   dashboardOverview,
   getInsightById,
@@ -643,6 +644,35 @@ export function createHttpServer(opts: HttpServerOptions): {
         return;
       }
 
+      // 1b. GET /api/annual-summary
+      if (method === 'GET' && pathname === '/api/annual-summary') {
+        const rawYear = nonEmpty(qs.get('year'));
+        const year = rawYear !== undefined ? Number(rawYear) : undefined;
+        if (year !== undefined && (!Number.isInteger(year) || year < 2000 || year > 2100)) {
+          throw new InputError(`year must be an integer between 2000 and 2100, got "${rawYear}"`);
+        }
+        const gap = parsePositiveInt(qs.get('gap'), 10, 120);
+        const rawGroupBy = nonEmpty(qs.get('groupBy')) ?? 'topic';
+        if (rawGroupBy !== 'topic' && rawGroupBy !== 'repo') {
+          throw new InputError(`groupBy must be topic or repo, got "${rawGroupBy}"`);
+        }
+        const scope = parseScopeFilter(qs.get('scope'));
+        const scopeConfig = liveScopeConfig();
+        const cacheKey = `annual|${year ?? 'cur'}|${tz}|${gap}|${rawGroupBy}|${scope}`;
+        const raw = getCachedForReq(cacheKey, () =>
+          annualHighlights(reqDb, {
+            year,
+            timezone: tz,
+            presenceGapMinutes: gap,
+            groupBy: rawGroupBy,
+            scope,
+            scopeConfig,
+          }),
+        );
+        sendRawJson(res, 200, raw);
+        return;
+      }
+
       // 1b. GET /api/stats/heatmap
       if (method === 'GET' && pathname === '/api/stats/heatmap') {
         const weeks = parsePositiveInt(qs.get('weeks'), 12, 52);
@@ -753,12 +783,14 @@ export function createHttpServer(opts: HttpServerOptions): {
         }
         const scope = parseScopeFilter(qs.get('scope'));
         const scopeConfig = liveScopeConfig();
+        const lite = qs.get('lite') === '1' || qs.get('lite') === 'true';
         const data = topicTree(reqDb, {
           status: rawStatus as TopicStatus | undefined,
           from: parseInstant(qs.get('from'), tz),
           to: parseInstant(qs.get('to'), tz),
           scope,
           scopeConfig,
+          includeAgentTime: !lite,
         });
         sendJson(res, 200, data);
         return;

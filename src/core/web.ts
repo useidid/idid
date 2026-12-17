@@ -144,11 +144,13 @@ function sessionFocusBySession(
   to: Ms,
   gapMinutes: number,
 ): Map<string, number> {
+  // CROSS JOIN forces SQLite to drive from human_actions' partial time indexes
+  // (turns_human_started / turns_interrupted_ended) instead of scanning sessions_ignored.
   const actions = all<{ ts: Ms; sessionId: string }>(
     db,
     `SELECT h.ts, h.session_id AS sessionId
        FROM human_actions h
-       JOIN sessions s ON s.id = h.session_id
+      CROSS JOIN sessions s ON s.id = h.session_id
       WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
       ORDER BY h.ts`,
     from,
@@ -1323,8 +1325,8 @@ export function calendarView(
     db,
     `SELECT s.agent
        FROM sessions s
-       JOIN session_overview o ON o.session_id = s.id
       WHERE s.kind = 'main' AND s.ignored = 0
+        AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.id)
       GROUP BY s.agent
       ORDER BY COUNT(*) DESC, s.agent`,
   ).map((r) => r.agent);
@@ -1392,7 +1394,14 @@ export interface TopicTreeNode extends Topic {
 
 export function topicTree(
   db: DatabaseSync,
-  opts: { status?: TopicStatus; from?: Ms; to?: Ms; scope?: ScopeFilter; scopeConfig?: ScopeConfig } = {},
+  opts: {
+    status?: TopicStatus;
+    from?: Ms;
+    to?: Ms;
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
+    includeAgentTime?: boolean;
+  } = {},
 ): {
   roots: TopicTreeNode[];
   flat: (Topic & {
@@ -1405,6 +1414,7 @@ export function topicTree(
   })[];
 } {
   const scopeFilter = opts.scope ?? 'all';
+  const includeAgentTime = opts.includeAgentTime ?? true;
   const resolver = createScopeResolver(db, opts.scopeConfig);
   const allowedIds = scopeFilter !== 'all' ? resolver.matchingSessionIds(scopeFilter) : undefined;
 
@@ -1418,29 +1428,51 @@ export function topicTree(
 
   const linkWhere = [`s.kind = 'main'`, 's.ignored = 0'];
   const linkParams: (string | number)[] = [];
-  if (opts.from !== undefined) {
-    linkWhere.push('o.last_active_at >= ?');
-    linkParams.push(opts.from);
-  }
-  if (opts.to !== undefined) {
-    linkWhere.push('o.started_at < ?');
-    linkParams.push(opts.to);
-  }
   pushSessionIdFilter(linkWhere, linkParams, 's.id', allowedIds);
 
+  const timeWhere: string[] = [];
+  const timeParams: (string | number)[] = [];
+  if (opts.from !== undefined) {
+    timeWhere.push('sp.lastActiveAt >= ?');
+    timeParams.push(opts.from);
+  }
+  if (opts.to !== undefined) {
+    timeWhere.push('sp.startedAt < ?');
+    timeParams.push(opts.to);
+  }
+  const timeWhereSql = timeWhere.length > 0 ? `WHERE ${timeWhere.join(' AND ')}` : '';
+
+  // Aggregate turn spans ONLY for topic-linked main sessions instead of scanning the full session_overview view.
   const linkRows = all<{ topicId: string; sessionId: string; lastActiveAt: Ms }>(
     db,
-    `SELECT DISTINCT l.topic_id AS topicId, s.id AS sessionId, o.last_active_at AS lastActiveAt
-       FROM topic_links l
-       JOIN sessions s ON s.id = l.session_id
-       JOIN session_overview o ON o.session_id = s.id
-      WHERE ${linkWhere.join(' AND ')}`,
+    `WITH linked AS (
+       SELECT DISTINCT l.topic_id AS topicId, s.id AS sessionId
+         FROM topic_links l
+         JOIN sessions s ON s.id = l.session_id
+        WHERE ${linkWhere.join(' AND ')}
+     ),
+     linked_sessions AS (
+       SELECT DISTINCT sessionId FROM linked
+     ),
+     session_span AS (
+       SELECT t.session_id AS sessionId,
+              MIN(t.started_at) AS startedAt,
+              MAX(COALESCE(t.ended_at, t.started_at)) AS lastActiveAt
+         FROM linked_sessions ls
+        CROSS JOIN turns t ON t.session_id = ls.sessionId
+        GROUP BY t.session_id
+     )
+     SELECT lk.topicId, lk.sessionId, sp.lastActiveAt
+       FROM linked lk
+       JOIN session_span sp ON sp.sessionId = lk.sessionId
+      ${timeWhereSql}`,
     ...linkParams,
+    ...timeParams,
   );
 
   const allSessionIds = [...new Set(linkRows.map((r) => r.sessionId))];
   const agentTimes =
-    allSessionIds.length === 0
+    !includeAgentTime || allSessionIds.length === 0
       ? new Map<string, number>()
       : agentTimeBySession(db, allSessionIds, DEFAULT_MAX_IDLE_GAP_MINUTES * 60_000);
   const lastActiveBySession = new Map<string, Ms>();
@@ -2295,9 +2327,13 @@ export function pendingAutoClassifyIds(
   const rows = all<{ id: string }>(
     db,
     `${STALE_MAIN_POOL_CTE}
-     SELECT sp.id FROM stale_pool sp ${spWhereSql}
-     UNION
-     SELECT up.id FROM updated_pool up ${upWhereSql}`,
+     SELECT id FROM (
+       SELECT sp.id, sp.lastActiveAt FROM stale_pool sp ${spWhereSql}
+       UNION ALL
+       SELECT up.id, up.lastActiveAt FROM updated_pool up ${upWhereSql}
+     )
+     GROUP BY id
+     ORDER BY MAX(lastActiveAt) DESC, id DESC`,
     ...spParams,
     ...upParams,
   );
@@ -2575,10 +2611,13 @@ export function heatmapStats(
     if (row.initiator === 'human') cell.humanInputs += 1;
   }
 
+  // CROSS JOIN forces SQLite to drive from human_actions' partial time indexes
+  // (turns_human_started / turns_interrupted_ended) instead of scanning sessions_ignored.
   const actions = all<{ ts: Ms; sessionId: string; agent: string; host: string }>(
     db,
     `SELECT h.ts, h.session_id AS sessionId, s.agent, s.host
-       FROM human_actions h JOIN sessions s ON s.id = h.session_id
+       FROM human_actions h
+      CROSS JOIN sessions s ON s.id = h.session_id
       WHERE h.ts >= ? AND h.ts < ? AND s.ignored = 0
       ORDER BY h.ts`,
     fromMs,
@@ -2670,4 +2709,473 @@ export function recentRuns(db: DatabaseSync, limit = 20): RecentRunItem[] {
       LIMIT ?`,
     Math.max(1, Math.min(100, limit)),
   );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Annual Highlights & Collaboration Portrait (GET /api/annual-summary)
+// ---------------------------------------------------------------------------
+
+export interface AnnualMonthBucket {
+  month: number; // 1..12
+  focusTimeMs: number;
+  sessions: number;
+  topName: string | null;
+}
+
+export type AnnualPersonaId =
+  | 'midnight_architect'
+  | 'early_bird_builder'
+  | 'deep_thinker'
+  | 'multi_agent_conductor'
+  | 'parallel_multiplier'
+  | 'steady_shipper';
+
+export interface AnnualPersona {
+  id: AnnualPersonaId;
+  zhTitle: string;
+  enTitle: string;
+  zhReason: string;
+  enReason: string;
+}
+
+export interface AnnualSummaryResponse {
+  year: number;
+  from: Ms;
+  to: Ms;
+  timezone: string;
+  groupBy: 'topic' | 'repo';
+  availableYears: number[];
+  focusTimeMs: number;
+  agentTimeMs: number;
+  agentWorkdays: number;
+  sessions: number;
+  activeDays: number;
+  activeHosts: number;
+  totalTokens: number;
+  pureThinkingRatio: number;
+  byMonth: AnnualMonthBucket[];
+  peakMonth: { month: number; focusTimeMs: number } | null;
+  peakDay: { date: string; focusTimeMs: number; sessions: number } | null;
+  longestStreakDays: number;
+  latestNight: { date: string; time: string; minutesAfterMidnight: number } | null;
+  persona: AnnualPersona;
+  topGroups: DashboardGroup[];
+  agentBreakdown: AgentBreakdownItem[];
+}
+
+function ymdToDayIndex(ymd: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return null;
+  return Math.round(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86_400_000);
+}
+
+function computeLongestStreakDays(dates: Iterable<string>): number {
+  const indices = [...new Set(dates)]
+    .map(ymdToDayIndex)
+    .filter((n): n is number => n !== null)
+    .sort((a, b) => a - b);
+  if (indices.length === 0) return 0;
+  let longest = 1;
+  let current = 1;
+  for (let i = 1; i < indices.length; i += 1) {
+    if (indices[i]! === indices[i - 1]! + 1) {
+      current += 1;
+      if (current > longest) longest = current;
+    } else if (indices[i]! !== indices[i - 1]!) {
+      current = 1;
+    }
+  }
+  return longest;
+}
+
+function classifyAnnualPersona(input: {
+  byHour: { hour: number; humanInputs: number }[];
+  pureThinkingRatio: number;
+  totalMainSessions: number;
+  agentBreakdown: AgentBreakdownItem[];
+  focusTimeMs: number;
+  agentTimeMs: number;
+}): AnnualPersona {
+  const totalInputs = input.byHour.reduce((acc, h) => acc + h.humanInputs, 0);
+  const lateInputs = input.byHour.filter((h) => h.hour >= 0 && h.hour < 5).reduce((acc, h) => acc + h.humanInputs, 0);
+  const lateShare = totalInputs > 0 ? lateInputs / totalInputs : 0;
+  if (lateShare >= 0.2) {
+    const pct = Math.round(lateShare * 100);
+    return {
+      id: 'midnight_architect',
+      zhTitle: '深夜架构师',
+      enTitle: 'Midnight Architect',
+      zhReason: `深夜 00:00–05:00 提问占比达 ${pct}%`,
+      enReason: `${pct}% of prompts happened between midnight and 5 AM`,
+    };
+  }
+
+  const morningInputs = input.byHour
+    .filter((h) => h.hour >= 6 && h.hour < 10)
+    .reduce((acc, h) => acc + h.humanInputs, 0);
+  const morningShare = totalInputs > 0 ? morningInputs / totalInputs : 0;
+  if (morningShare >= 0.28) {
+    const pct = Math.round(morningShare * 100);
+    return {
+      id: 'early_bird_builder',
+      zhTitle: '早鸟攻坚派',
+      enTitle: 'Early-Bird Builder',
+      zhReason: `早间 06:00–10:00 提问占比达 ${pct}%`,
+      enReason: `${pct}% of prompts happened between 6 and 10 AM`,
+    };
+  }
+
+  if (input.totalMainSessions > 0 && input.pureThinkingRatio >= 55) {
+    const pct = Math.round(input.pureThinkingRatio);
+    return {
+      id: 'deep_thinker',
+      zhTitle: '深度思考者',
+      enTitle: 'Deep Thinker',
+      zhReason: `纯问答与方案推演占 ${pct}%`,
+      enReason: `${pct}% of sessions focused on Q&A and design thinking`,
+    };
+  }
+
+  const activeAgents = input.agentBreakdown.filter((a) => a.sessions > 0);
+  if (activeAgents.length >= 3 && (activeAgents[0]?.share ?? 100) < 70) {
+    return {
+      id: 'multi_agent_conductor',
+      zhTitle: '多 Agent 指挥官',
+      enTitle: 'Multi-Agent Conductor',
+      zhReason: `协同驾驭 ${activeAgents.length} 个 AI 搭档`,
+      enReason: `Orchestrated ${activeAgents.length} AI coding partners`,
+    };
+  }
+
+  if (input.focusTimeMs > 0 && input.agentTimeMs / input.focusTimeMs >= 2.2) {
+    const ratio = (input.agentTimeMs / input.focusTimeMs).toFixed(1);
+    return {
+      id: 'parallel_multiplier',
+      zhTitle: '高杠杆推进器',
+      enTitle: 'Parallel Multiplier',
+      zhReason: `AI 并行执行达个人专注的 ${ratio} 倍`,
+      enReason: `${ratio}x AI execution leverage over human focus time`,
+    };
+  }
+
+  return {
+    id: 'steady_shipper',
+    zhTitle: '稳健交付者',
+    enTitle: 'Steady Shipper',
+    zhReason: '节奏稳健，持续推进每条主线',
+    enReason: 'Steady cadence across core workstreams',
+  };
+}
+
+export function annualHighlights(
+  db: DatabaseSync,
+  opts: {
+    year?: number;
+    from?: Ms;
+    to?: Ms;
+    timezone: string;
+    presenceGapMinutes?: number;
+    groupBy?: 'topic' | 'repo';
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
+    now?: Ms;
+  },
+): AnnualSummaryResponse {
+  const nowMs = opts.now ?? Date.now();
+  const tz = opts.timezone;
+  const currentYear = Number(formatLocal(nowMs, tz).slice(0, 4));
+  const year =
+    opts.year !== undefined
+      ? opts.year
+      : opts.from !== undefined
+        ? Number(formatLocal(opts.from, tz).slice(0, 4))
+        : currentYear;
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    throw new InputError(`year must be an integer between 2000 and 2100, got "${String(opts.year)}"`);
+  }
+
+  const from = opts.from ?? parseTime(`${year}-01-01`, tz);
+  const to = opts.to ?? parseTime(`${year + 1}-01-01`, tz);
+  const groupBy = opts.groupBy ?? 'topic';
+  const scopeFilter = opts.scope ?? 'all';
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+
+  // Discover all local years with at least one main session (respecting scope filter)
+  const yearConds = [`s.kind = 'main'`, 's.ignored = 0'];
+  const yearParams: (string | number)[] = [];
+  pushSessionIdFilter(yearConds, yearParams, 's.id', allowedIds);
+  const sessionYearSpans = all<{ minTs: Ms; maxTs: Ms }>(
+    db,
+    `SELECT MIN(t.started_at) AS minTs, MAX(COALESCE(t.ended_at, t.started_at)) AS maxTs
+       FROM turns t JOIN sessions s ON s.id = t.session_id
+      WHERE ${yearConds.join(' AND ')}
+      GROUP BY s.id`,
+    ...yearParams,
+  );
+  const yearSet = new Set<number>();
+  for (const row of sessionYearSpans) {
+    const sy = Number(formatLocal(row.minTs, tz).slice(0, 4));
+    const ey = Number(formatLocal(row.maxTs, tz).slice(0, 4));
+    if (sy >= 2000 && sy <= 2100) yearSet.add(sy);
+    if (ey >= 2000 && ey <= 2100) yearSet.add(ey);
+  }
+  if (yearSet.size === 0) yearSet.add(currentYear);
+  const availableYears = [...yearSet].sort((a, b) => b - a);
+
+  const ov = dashboardOverview(db, {
+    from,
+    to,
+    timezone: tz,
+    presenceGapMinutes: opts.presenceGapMinutes,
+    groupBy,
+    scope: scopeFilter,
+    scopeConfig: opts.scopeConfig,
+    compact: true,
+    now: nowMs,
+  });
+
+  const focusTimeMs = ov.stats.focus.timeMs;
+  const agentTimeMs = ov.stats.agent.timeMs;
+  const agentWorkdays = Math.round((agentTimeMs / 3_600_000 / 8) * 10) / 10;
+  const totalTokens =
+    (ov.stats.tokens.input ?? 0) +
+    (ov.stats.tokens.output ?? 0) +
+    (ov.stats.tokens.cacheRead ?? 0) +
+    (ov.stats.tokens.cacheWrite ?? 0);
+  const activeHosts = ov.validSessions === 0 ? 0 : ov.activeHosts;
+
+  // Per-turn pass for exact per-day sessions, per-month sessions & topName, and latestNight (00:00–04:59)
+  const turnConds = [`s.kind = 'main'`, 's.ignored = 0', 't.started_at >= ?', 't.started_at < ?'];
+  const turnParams: (string | number)[] = [from, to];
+  pushSessionIdFilter(turnConds, turnParams, 's.id', allowedIds);
+  const turnRows = all<{
+    sessionId: string;
+    startedAt: Ms;
+    endedAt: Ms | null;
+    repoUrl: string | null;
+    cwd: string | null;
+  }>(
+    db,
+    `SELECT t.session_id AS sessionId, t.started_at AS startedAt, t.ended_at AS endedAt,
+            s.repo_url AS repoUrl, s.cwd
+       FROM turns t JOIN sessions s ON s.id = t.session_id
+      WHERE ${turnConds.join(' AND ')}`,
+    ...turnParams,
+  );
+
+  // Primary topic name per session (prefers user links, newest)
+  const primaryTopicBySession = new Map<string, string>();
+  if (turnRows.length > 0 && groupBy === 'topic') {
+    const activeSessionIds = [...new Set(turnRows.map((r) => r.sessionId))];
+    for (const row of all<{ sessionId: string; topicName: string }>(
+      db,
+      `SELECT l.session_id AS sessionId, tp.name AS topicName
+         FROM topic_links l JOIN topics tp ON tp.id = l.topic_id
+        WHERE l.session_id IN (SELECT value FROM json_each(?))
+        ORDER BY l.source = 'user' DESC, l.created_at DESC, l.rowid DESC`,
+      JSON.stringify(activeSessionIds),
+    )) {
+      if (!primaryTopicBySession.has(row.sessionId)) {
+        primaryTopicBySession.set(row.sessionId, row.topicName);
+      }
+    }
+  }
+
+  const daySessions = new Map<string, Set<string>>();
+  const monthSessions: Set<string>[] = Array.from({ length: 12 }, () => new Set<string>());
+  const monthLabelTurns: Map<string, number>[] = Array.from({ length: 12 }, () => new Map<string, number>());
+
+  const nightState: {
+    best: { date: string; time: string; minutesAfterMidnight: number; ts: Ms } | null;
+  } = { best: null };
+  const checkNight = (ts: Ms) => {
+    if (ts < from || ts >= to) return;
+    const iso = formatLocal(ts, tz);
+    const hour = Number(iso.slice(11, 13));
+    if (hour >= 0 && hour < 5) {
+      const minute = Number(iso.slice(14, 16));
+      const minutesAfterMidnight = hour * 60 + minute;
+      const prev = nightState.best;
+      if (
+        !prev ||
+        minutesAfterMidnight > prev.minutesAfterMidnight ||
+        (minutesAfterMidnight === prev.minutesAfterMidnight && ts > prev.ts)
+      ) {
+        nightState.best = {
+          date: iso.slice(0, 10),
+          time: iso.slice(11, 16),
+          minutesAfterMidnight,
+          ts,
+        };
+      }
+    }
+  };
+
+  for (const row of turnRows) {
+    const startIso = formatLocal(row.startedAt, tz);
+    const dayStr = startIso.slice(0, 10);
+    const monthNum = Number(startIso.slice(5, 7));
+    if (monthNum >= 1 && monthNum <= 12) {
+      monthSessions[monthNum - 1]!.add(row.sessionId);
+      let ds = daySessions.get(dayStr);
+      if (!ds) {
+        ds = new Set<string>();
+        daySessions.set(dayStr, ds);
+      }
+      ds.add(row.sessionId);
+
+      const canon = canonicalRepo(row.repoUrl, row.cwd);
+      const label =
+        groupBy === 'topic'
+          ? (primaryTopicBySession.get(row.sessionId) ?? canon?.name ?? null)
+          : (canon?.name ?? null);
+      if (label) {
+        const mMap = monthLabelTurns[monthNum - 1]!;
+        mMap.set(label, (mMap.get(label) ?? 0) + 1);
+      }
+    }
+
+    checkNight(row.startedAt);
+    if (row.endedAt !== null && row.endedAt !== row.startedAt) {
+      checkNight(row.endedAt);
+    }
+  }
+
+  // Monthly focus & active days / peakDay / longestStreakDays
+  const monthFocusMs = Array.from({ length: 12 }, () => 0);
+  const dayStatsMap = new Map<string, { focusTimeMs: number; turns: number; humanInputs: number }>();
+  for (const d of ov.stats.byDay) {
+    if (d.focusTimeMs <= 0 && d.turns <= 0 && d.humanInputs <= 0) continue;
+    dayStatsMap.set(d.date, { focusTimeMs: d.focusTimeMs, turns: d.turns, humanInputs: d.humanInputs });
+    const mNum = Number(d.date.slice(5, 7));
+    if (mNum >= 1 && mNum <= 12) {
+      monthFocusMs[mNum - 1]! += d.focusTimeMs;
+    }
+  }
+
+  const allActiveDates = new Set<string>([...daySessions.keys(), ...dayStatsMap.keys()]);
+  const activeDays = allActiveDates.size;
+  const longestStreakDays = computeLongestStreakDays(allActiveDates);
+
+  let peakDay: { date: string; focusTimeMs: number; sessions: number } | null = null;
+  let peakDayTurns = -1;
+  for (const date of allActiveDates) {
+    const ds = dayStatsMap.get(date);
+    const focus = ds?.focusTimeMs ?? 0;
+    const sessionsCount = daySessions.get(date)?.size ?? 0;
+    const turns = ds?.turns ?? 0;
+    if (
+      !peakDay ||
+      focus > peakDay.focusTimeMs ||
+      (focus === peakDay.focusTimeMs && sessionsCount > peakDay.sessions) ||
+      (focus === peakDay.focusTimeMs && sessionsCount === peakDay.sessions && turns > peakDayTurns) ||
+      (focus === peakDay.focusTimeMs && sessionsCount === peakDay.sessions && turns === peakDayTurns && date > peakDay.date)
+    ) {
+      peakDay = { date, focusTimeMs: focus, sessions: sessionsCount };
+      peakDayTurns = turns;
+    }
+  }
+
+  const byMonth: AnnualMonthBucket[] = Array.from({ length: 12 }, (_, idx) => {
+    const labelMap = monthLabelTurns[idx]!;
+    let topName: string | null = null;
+    let bestScore = -1;
+    for (const [name, score] of labelMap.entries()) {
+      if (score > bestScore) {
+        bestScore = score;
+        topName = name;
+      }
+    }
+    return {
+      month: idx + 1,
+      focusTimeMs: monthFocusMs[idx]!,
+      sessions: monthSessions[idx]!.size,
+      topName,
+    };
+  });
+
+  let peakMonth: { month: number; focusTimeMs: number } | null = null;
+  let peakMonthSessions = -1;
+  for (const m of byMonth) {
+    if (m.focusTimeMs <= 0 && m.sessions <= 0) continue;
+    if (
+      !peakMonth ||
+      m.focusTimeMs > peakMonth.focusTimeMs ||
+      (m.focusTimeMs === peakMonth.focusTimeMs && m.sessions > peakMonthSessions)
+    ) {
+      peakMonth = { month: m.month, focusTimeMs: m.focusTimeMs };
+      peakMonthSessions = m.sessions;
+    }
+  }
+
+  // Top 3 groups + Other remainder (reusing dashboardOverview's ranking & unlinked split)
+  const rankedGroups = [...ov.groups]
+    .filter((g) => g.focusShare > 0 || g.sessions > 0)
+    .sort((a, b) => b.focusShare - a.focusShare || b.focusTimeMs - a.focusTimeMs || b.sessions - a.sessions);
+  const top3 = rankedGroups.slice(0, 3);
+  const rest = rankedGroups.slice(3);
+  const topGroups: DashboardGroup[] = [...top3];
+  if (rest.length > 0) {
+    const top3ShareSum = top3.reduce((acc, g) => acc + g.focusShare, 0);
+    const otherShare =
+      focusTimeMs > 0 ? Math.max(0, Math.round((100 - top3ShareSum) * 10) / 10) : 0;
+    const otherFocusMs = rest.reduce((acc, g) => acc + g.focusTimeMs, 0);
+    const otherAgentMs = rest.reduce((acc, g) => acc + g.agentTimeMs, 0);
+    const otherSessions = rest.reduce((acc, g) => acc + g.sessions, 0);
+    const otherTurns = rest.reduce((acc, g) => acc + g.turns, 0);
+    const otherInputs = rest.reduce((acc, g) => acc + g.humanInputs, 0);
+    if (otherShare > 0 || (focusTimeMs === 0 && otherSessions > 0)) {
+      topGroups.push({
+        id: '__other__',
+        name: '其他',
+        focusTimeMs: otherFocusMs,
+        focusShare: otherShare,
+        agentTimeMs: otherAgentMs,
+        sessions: otherSessions,
+        turns: otherTurns,
+        humanInputs: otherInputs,
+      });
+    }
+  }
+
+  const persona = classifyAnnualPersona({
+    byHour: ov.stats.byHour,
+    pureThinkingRatio: ov.pureThinking.ratio,
+    totalMainSessions: ov.pureThinking.totalMainSessions,
+    agentBreakdown: ov.agentBreakdown,
+    focusTimeMs,
+    agentTimeMs,
+  });
+
+  return {
+    year,
+    from,
+    to,
+    timezone: tz,
+    groupBy,
+    availableYears,
+    focusTimeMs,
+    agentTimeMs,
+    agentWorkdays,
+    sessions: ov.validSessions,
+    activeDays,
+    activeHosts,
+    totalTokens,
+    pureThinkingRatio: ov.pureThinking.ratio,
+    byMonth,
+    peakMonth,
+    peakDay,
+    longestStreakDays,
+    latestNight: nightState.best
+      ? {
+          date: nightState.best.date,
+          time: nightState.best.time,
+          minutesAfterMidnight: nightState.best.minutesAfterMidnight,
+        }
+      : null,
+    persona,
+    topGroups,
+    agentBreakdown: ov.agentBreakdown,
+  };
 }

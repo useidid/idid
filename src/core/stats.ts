@@ -343,11 +343,13 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
   const turnById = new Map(turns.map((turn) => [turn.id, turn]));
   const turnOf = (id: string) =>
     entry(turnById, id, () => get<TurnRow>(db, `${TURNS} WHERE t.id = ?`, id)!);
+  // CROSS JOIN forces SQLite to drive from human_actions' partial time indexes
+  // (turns_human_started / turns_interrupted_ended) instead of scanning sessions_ignored.
   const actions = all<{ ts: Ms; turnId: string }>(
     db,
     `SELECT h.ts, h.turn_id AS turnId
        FROM human_actions h
-       JOIN sessions s ON s.id = h.session_id
+      CROSS JOIN sessions s ON s.id = h.session_id
        LEFT JOIN sessions p ON s.kind <> 'main' AND p.id = s.parent_id
       WHERE h.ts >= ? AND h.ts < ?
         AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0

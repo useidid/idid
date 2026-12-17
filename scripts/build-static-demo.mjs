@@ -38,6 +38,7 @@ async function exportLocaleDataset(lang, tmpDir) {
   const { openDatabase, all } = await import('../src/schema.ts');
   const { seedDemoDatabase } = await import('../src/demo.ts');
   const {
+    annualHighlights,
     calendarView,
     dashboardOverview,
     recentRuns,
@@ -65,6 +66,14 @@ async function exportLocaleDataset(lang, tmpDir) {
     const weekOverview = dashboardOverview(db, {
       from: ANCHOR_DAY_START_MS - 6 * DAY,
       to: ANCHOR_DAY_START_MS + DAY,
+      timezone: 'UTC',
+      presenceGapMinutes: 10,
+      groupBy: 'topic',
+      now: ANCHOR_NOW_MS,
+    });
+
+    const annualSummary = annualHighlights(db, {
+      year: new Date(ANCHOR_NOW_MS).getUTCFullYear(),
       timezone: 'UTC',
       presenceGapMinutes: 10,
       groupBy: 'topic',
@@ -393,6 +402,7 @@ async function exportLocaleDataset(lang, tmpDir) {
       },
       runnerModels,
       runs,
+      annualSummary,
       counts: {
         subagentSessions: countOf('subagent'),
         systemSessions: countOf('system'),

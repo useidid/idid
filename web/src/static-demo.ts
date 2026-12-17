@@ -9,6 +9,7 @@ import {
 import type {
   Agent,
   AgentBreakdownItem,
+  AnnualSummaryResponse,
   CalendarDayHeat,
   CalendarRepoSpan,
   CalendarResponse,
@@ -115,6 +116,7 @@ export interface StaticLocaleDataset {
   };
   runnerModels: Record<string, RunnerModelsResponse>;
   runs: RecentRunItem[];
+  annualSummary?: AnnualSummaryResponse;
   counts: {
     subagentSessions: number;
     systemSessions: number;
@@ -301,6 +303,49 @@ function shiftLocaleDataset(raw: StaticLocaleDataset, deltaMs: number, dayDiff: 
       },
     },
     runs: raw.runs.map((r) => ({ ...r, createdAt: sh(r.createdAt) })),
+    annualSummary: raw.annualSummary
+      ? (() => {
+          const orig = raw.annualSummary!;
+          const targetYear = new Date().getFullYear();
+          const curMonth = new Date().getMonth() + 1;
+          const origPeakMonth = orig.peakMonth?.month ?? curMonth;
+          const activeMonths = orig.byMonth.filter((m) => m.focusTimeMs > 0 || m.sessions > 0);
+          const maxActiveMonth = activeMonths.length > 0 ? Math.max(...activeMonths.map((m) => m.month)) : origPeakMonth;
+          const monthDelta = curMonth - maxActiveMonth;
+          const nextMonths = Array.from({ length: 12 }, (_, i) => ({
+            month: i + 1,
+            focusTimeMs: 0,
+            sessions: 0,
+            topName: null as string | null,
+          }));
+          for (const m of orig.byMonth) {
+            if (m.focusTimeMs <= 0 && m.sessions <= 0) continue;
+            const shiftedM = Math.max(1, Math.min(12, m.month + monthDelta));
+            const dst = nextMonths[shiftedM - 1]!;
+            dst.focusTimeMs += m.focusTimeMs;
+            dst.sessions += m.sessions;
+            if (!dst.topName && m.topName) dst.topName = m.topName;
+          }
+          let nextPeakMonth: { month: number; focusTimeMs: number } | null = null;
+          for (const m of nextMonths) {
+            if (m.focusTimeMs <= 0 && m.sessions <= 0) continue;
+            if (!nextPeakMonth || m.focusTimeMs > nextPeakMonth.focusTimeMs) {
+              nextPeakMonth = { month: m.month, focusTimeMs: m.focusTimeMs };
+            }
+          }
+          return {
+            ...orig,
+            year: targetYear,
+            from: new Date(targetYear, 0, 1).getTime(),
+            to: new Date(targetYear + 1, 0, 1).getTime(),
+            availableYears: [targetYear],
+            byMonth: nextMonths,
+            peakMonth: nextPeakMonth,
+            peakDay: orig.peakDay ? { ...orig.peakDay, date: shYmd(orig.peakDay.date) } : null,
+            latestNight: orig.latestNight ? { ...orig.latestNight, date: shYmd(orig.latestNight.date) } : null,
+          };
+        })()
+      : undefined,
   };
 }
 
@@ -1287,6 +1332,42 @@ export async function staticDemoRequest<T>(
   const ds = await getDataset(lang);
 
   if (pathname === '/api/overview') return handleOverview(ds, qs, lang) as T;
+  if (pathname === '/api/annual-summary') {
+    const requestedYear = qs.get('year') ? Number(qs.get('year')) : new Date().getFullYear();
+    const base = ds.annualSummary;
+    if (base && requestedYear === base.year) return base as T;
+    const y = Number.isInteger(requestedYear) ? requestedYear : new Date().getFullYear();
+    return {
+      year: y,
+      from: new Date(y, 0, 1).getTime(),
+      to: new Date(y + 1, 0, 1).getTime(),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      groupBy: qs.get('groupBy') === 'repo' ? 'repo' : 'topic',
+      availableYears: base?.availableYears ?? [new Date().getFullYear()],
+      focusTimeMs: 0,
+      agentTimeMs: 0,
+      agentWorkdays: 0,
+      sessions: 0,
+      activeDays: 0,
+      activeHosts: 0,
+      totalTokens: 0,
+      pureThinkingRatio: 0,
+      byMonth: Array.from({ length: 12 }, (_, i) => ({ month: i + 1, focusTimeMs: 0, sessions: 0, topName: null })),
+      peakMonth: null,
+      peakDay: null,
+      longestStreakDays: 0,
+      latestNight: null,
+      persona: {
+        id: 'steady_shipper',
+        zhTitle: '稳健交付者',
+        enTitle: 'Steady Shipper',
+        zhReason: '节奏稳健，持续推进每条主线',
+        enReason: 'Steady cadence across core workstreams',
+      },
+      topGroups: [],
+      agentBreakdown: [],
+    } as T;
+  }
   if (pathname === '/api/stats/heatmap') return handleHeatmap(ds, qs) as T;
   if (pathname === '/api/today-pulse') return handleTodayPulse(ds, qs) as T;
   if (pathname === '/api/calendar') return handleCalendar(ds, qs) as T;
@@ -1342,7 +1423,7 @@ export async function staticDemoRequest<T>(
 
   if (pathname === '/api/update/status') {
     return {
-      currentVersion: ds.sources.version ?? '0.2.5',
+      currentVersion: ds.sources.version ?? '0.2.6',
       latestVersion: null,
       hasUpdate: false,
       releaseUrl: null,

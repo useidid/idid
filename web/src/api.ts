@@ -39,6 +39,7 @@ export type InsightKind =
   | 'daily'
   | 'weekly'
   | 'monthly'
+  | 'yearly'
   | 'self-mirror'
   | 'topic-progress'
   | ReflectionInsightKind;
@@ -50,14 +51,18 @@ export type ReportPeriodPreset =
   | 'last_week'
   | 'this_month'
   | 'last_month'
+  | 'this_year'
+  | 'last_year'
   | 'custom';
+
+export type ReportGranularity = 'day' | 'week' | 'month' | 'year' | 'custom';
 
 export interface ReportPeriodRange {
   from: string;
   to: string;
   endInclusive: string;
   days: number;
-  kind: 'daily' | 'weekly' | 'monthly';
+  kind: 'daily' | 'weekly' | 'monthly' | 'yearly';
   valid: boolean;
 }
 
@@ -180,6 +185,7 @@ export interface OverviewResponse {
     sessions: { main: number; subagent: number; system: number };
     turns: number;
     humanInputs: number;
+    tokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
     agent: { timeMs: number; maxIdleGapMinutes: number; uncappedTimeMs: number };
     focus: { timeMs: number; presenceGapMinutes: number; actions: number };
     byDay: { date: string; focusTimeMs: number; agentTimeMs: number; humanInputs: number; turns: number }[];
@@ -196,6 +202,54 @@ export interface OverviewResponse {
   pureThinking: { sessions: number; totalMainSessions: number; ratio: number };
   groups: DashboardGroup[];
   stalledTopics: StalledTopicItem[];
+}
+
+export interface AnnualMonthBucket {
+  month: number;
+  focusTimeMs: number;
+  sessions: number;
+  topName: string | null;
+}
+
+export type AnnualPersonaId =
+  | 'midnight_architect'
+  | 'early_bird_builder'
+  | 'deep_thinker'
+  | 'multi_agent_conductor'
+  | 'parallel_multiplier'
+  | 'steady_shipper';
+
+export interface AnnualPersona {
+  id: AnnualPersonaId;
+  zhTitle: string;
+  enTitle: string;
+  zhReason: string;
+  enReason: string;
+}
+
+export interface AnnualSummaryResponse {
+  year: number;
+  from: number;
+  to: number;
+  timezone: string;
+  groupBy: 'topic' | 'repo';
+  availableYears: number[];
+  focusTimeMs: number;
+  agentTimeMs: number;
+  agentWorkdays: number;
+  sessions: number;
+  activeDays: number;
+  activeHosts: number;
+  totalTokens: number;
+  pureThinkingRatio: number;
+  byMonth: AnnualMonthBucket[];
+  peakMonth: { month: number; focusTimeMs: number } | null;
+  peakDay: { date: string; focusTimeMs: number; sessions: number } | null;
+  longestStreakDays: number;
+  latestNight: { date: string; time: string; minutesAfterMidnight: number } | null;
+  persona: AnnualPersona;
+  topGroups: DashboardGroup[];
+  agentBreakdown: AgentBreakdownItem[];
 }
 
 export interface HeatmapDay {
@@ -749,6 +803,24 @@ export const api = {
     if (params.compact) q.set('compact', '1');
     return request<OverviewResponse>(`/api/overview?${q}`, { signal });
   },
+  annualSummary: (
+    params: {
+      year?: number;
+      gap: number;
+      groupBy: 'topic' | 'repo';
+      scope?: ScopeFilter;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams({
+      gap: String(params.gap),
+      groupBy: params.groupBy,
+      tz: localTz(),
+    });
+    if (params.year !== undefined) q.set('year', String(params.year));
+    if (params.scope && params.scope !== 'all') q.set('scope', params.scope);
+    return request<AnnualSummaryResponse>(`/api/annual-summary?${q}`, { signal });
+  },
   heatmap: (
     params: { weeks?: number; gap: number; agent?: string; scope?: ScopeFilter } = { gap: 10 },
     signal?: AbortSignal,
@@ -819,9 +891,12 @@ export const api = {
     if (params.agent) q.set('agent', params.agent);
     return request<UnclassifiedResponse>(`/api/unclassified?${q}`);
   },
-  topics: (scope?: ScopeFilter) => {
-    const q = scope && scope !== 'all' ? `?scope=${scope}` : '';
-    return request<{ roots: TopicTreeNode[]; flat: Topic[] }>(`/api/topics${q}`);
+  topics: (scope?: ScopeFilter, opts?: { lite?: boolean }) => {
+    const q = new URLSearchParams();
+    if (scope && scope !== 'all') q.set('scope', scope);
+    if (opts?.lite) q.set('lite', '1');
+    const qs = q.toString();
+    return request<{ roots: TopicTreeNode[]; flat: Topic[] }>(`/api/topics${qs ? `?${qs}` : ''}`);
   },
   createTopic: (body: { name: string; parentId?: string | null; scope?: WorkScope | null }) =>
     request<{ topic: Topic }>('/api/topics', { method: 'POST', body: JSON.stringify(body) }),
@@ -1176,89 +1251,133 @@ export function addYmdDays(ymd: string, deltaDays: number): string {
   return formatUtcYmd(utc + deltaDays * 86_400_000);
 }
 
+/** Maps legacy presets (`today`, `last_week`, `this_year`, etc.) to `{ granularity, offset }` for the stepper picker. */
+export function mapPresetToGranularityOffset(
+  preset: ReportPeriodPreset,
+): { granularity: ReportGranularity; offset: number } {
+  switch (preset) {
+    case 'today':
+      return { granularity: 'day', offset: 0 };
+    case 'yesterday':
+      return { granularity: 'day', offset: -1 };
+    case 'this_week':
+      return { granularity: 'week', offset: 0 };
+    case 'last_week':
+      return { granularity: 'week', offset: -1 };
+    case 'this_month':
+      return { granularity: 'month', offset: 0 };
+    case 'last_month':
+      return { granularity: 'month', offset: -1 };
+    case 'this_year':
+      return { granularity: 'year', offset: 0 };
+    case 'last_year':
+      return { granularity: 'year', offset: -1 };
+    case 'custom':
+      return { granularity: 'custom', offset: 0 };
+  }
+}
+
+/**
+ * Computes half-open [from, to) report bounds for any granularity and step offset
+ * (`offset = 0` is current period, `-1` is previous, `-2` is 2 periods ago, clamped <= 0).
+ */
+export function computeSteppedReportRange(
+  granularity: Exclude<ReportGranularity, 'custom'>,
+  offset = 0,
+  opts: { now?: number } = {},
+): ReportPeriodRange & { year: number; month: number } {
+  const step = Math.min(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
+  const now = opts.now ?? Date.now();
+  const d = new Date(now);
+  const todayYmd = formatLocalDate(startOfLocalDay(now));
+
+  if (granularity === 'day') {
+    const target = addYmdDays(todayYmd, step);
+    const [y, mo] = target.split('-').map(Number);
+    return {
+      from: target,
+      to: addYmdDays(target, 1),
+      endInclusive: target,
+      days: 1,
+      kind: 'daily',
+      valid: true,
+      year: y || d.getFullYear(),
+      month: mo || d.getMonth() + 1,
+    };
+  }
+
+  if (granularity === 'week') {
+    const baseMon = formatLocalDate(startOfLocalWeekMonday(now));
+    const targetMon = addYmdDays(baseMon, step * 7);
+    const [y, mo] = targetMon.split('-').map(Number);
+    return {
+      from: targetMon,
+      to: addYmdDays(targetMon, 7),
+      endInclusive: addYmdDays(targetMon, 6),
+      days: 7,
+      kind: 'weekly',
+      valid: true,
+      year: y || d.getFullYear(),
+      month: mo || d.getMonth() + 1,
+    };
+  }
+
+  if (granularity === 'month') {
+    const startDate = new Date(d.getFullYear(), d.getMonth() + step, 1);
+    const nextDate = new Date(d.getFullYear(), d.getMonth() + step + 1, 1);
+    const from = formatLocalDate(startDate.getTime());
+    const to = formatLocalDate(nextDate.getTime());
+    const fromUtc = parseYmdUtcMs(from)!;
+    const toUtc = parseYmdUtcMs(to)!;
+    return {
+      from,
+      to,
+      endInclusive: addYmdDays(to, -1),
+      days: Math.round((toUtc - fromUtc) / 86_400_000),
+      kind: 'monthly',
+      valid: true,
+      year: startDate.getFullYear(),
+      month: startDate.getMonth() + 1,
+    };
+  }
+
+  const y = d.getFullYear() + step;
+  const from = `${y}-01-01`;
+  const to = `${y + 1}-01-01`;
+  const days = Math.round((Date.UTC(y + 1, 0, 1) - Date.UTC(y, 0, 1)) / 86_400_000);
+  return {
+    from,
+    to,
+    endInclusive: `${y}-12-31`,
+    days,
+    kind: 'yearly',
+    valid: true,
+    year: y,
+    month: 1,
+  };
+}
+
 /**
  * Computes half-open [from, to) report bounds and auto-mapped report kind
- * (1 day -> daily, 2..10 days -> weekly, > 10 days -> monthly) for 6 quick presets + custom range.
+ * (1 day -> daily, 2..10 days -> weekly, 11..180 days -> monthly, >180d or full year -> yearly).
  */
 export function computeReportPeriodRange(
   preset: ReportPeriodPreset,
   opts: { now?: number; customStart?: string; customEnd?: string } = {},
 ): ReportPeriodRange {
-  const now = opts.now ?? Date.now();
-  const d = new Date(now);
-  const todayYmd = formatLocalDate(startOfLocalDay(now));
-
-  if (preset === 'today') {
-    return {
-      from: todayYmd,
-      to: addYmdDays(todayYmd, 1),
-      endInclusive: todayYmd,
-      days: 1,
-      kind: 'daily',
-      valid: true,
-    };
-  }
-  if (preset === 'yesterday') {
-    const yestYmd = addYmdDays(todayYmd, -1);
-    return {
-      from: yestYmd,
-      to: todayYmd,
-      endInclusive: yestYmd,
-      days: 1,
-      kind: 'daily',
-      valid: true,
-    };
-  }
-  if (preset === 'this_week') {
-    const monYmd = formatLocalDate(startOfLocalWeekMonday(now));
-    return {
-      from: monYmd,
-      to: addYmdDays(monYmd, 7),
-      endInclusive: addYmdDays(monYmd, 6),
-      days: 7,
-      kind: 'weekly',
-      valid: true,
-    };
-  }
-  if (preset === 'last_week') {
-    const thisMonYmd = formatLocalDate(startOfLocalWeekMonday(now));
-    const prevMonYmd = addYmdDays(thisMonYmd, -7);
-    return {
-      from: prevMonYmd,
-      to: thisMonYmd,
-      endInclusive: addYmdDays(thisMonYmd, -1),
-      days: 7,
-      kind: 'weekly',
-      valid: true,
-    };
-  }
-  if (preset === 'this_month') {
-    const mStart = formatLocalDate(new Date(d.getFullYear(), d.getMonth(), 1).getTime());
-    const nextStart = formatLocalDate(new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime());
-    const startUtc = parseYmdUtcMs(mStart)!;
-    const nextUtc = parseYmdUtcMs(nextStart)!;
-    return {
-      from: mStart,
-      to: nextStart,
-      endInclusive: addYmdDays(nextStart, -1),
-      days: Math.round((nextUtc - startUtc) / 86_400_000),
-      kind: 'monthly',
-      valid: true,
-    };
-  }
-  if (preset === 'last_month') {
-    const prevStart = formatLocalDate(new Date(d.getFullYear(), d.getMonth() - 1, 1).getTime());
-    const curStart = formatLocalDate(new Date(d.getFullYear(), d.getMonth(), 1).getTime());
-    const prevUtc = parseYmdUtcMs(prevStart)!;
-    const curUtc = parseYmdUtcMs(curStart)!;
-    return {
-      from: prevStart,
-      to: curStart,
-      endInclusive: addYmdDays(curStart, -1),
-      days: Math.round((curUtc - prevUtc) / 86_400_000),
-      kind: 'monthly',
-      valid: true,
-    };
+  if (preset !== 'custom') {
+    const { granularity, offset } = mapPresetToGranularityOffset(preset);
+    if (granularity !== 'custom') {
+      const r = computeSteppedReportRange(granularity, offset, { now: opts.now });
+      return {
+        from: r.from,
+        to: r.to,
+        endInclusive: r.endInclusive,
+        days: r.days,
+        kind: r.kind,
+        valid: r.valid,
+      };
+    }
   }
 
   const start = (opts.customStart ?? '').trim();
@@ -1276,7 +1395,10 @@ export function computeReportPeriodRange(
     };
   }
   const days = Math.round((endUtc - startUtc) / 86_400_000) + 1;
-  const kind: 'daily' | 'weekly' | 'monthly' = days <= 1 ? 'daily' : days <= 10 ? 'weekly' : 'monthly';
+  const isFullYear =
+    start.endsWith('-01-01') && end.endsWith('-12-31') && start.slice(0, 4) === end.slice(0, 4);
+  const kind: 'daily' | 'weekly' | 'monthly' | 'yearly' =
+    days <= 1 ? 'daily' : days <= 10 ? 'weekly' : isFullYear || days > 180 ? 'yearly' : 'monthly';
   return {
     from: start,
     to: addYmdDays(end, 1),
@@ -1320,6 +1442,7 @@ export function shortProject(project: string | null): string {
 }
 
 export function formatTokenCount(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));

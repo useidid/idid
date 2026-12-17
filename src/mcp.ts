@@ -642,7 +642,7 @@ const TOOLS: Tool[] = [
   {
     name: 'write_insight',
     description:
-      'Saves a daily, weekly or monthly report. Reports are never overwritten: saving one for a ' +
+      'Saves a daily, weekly, monthly, or yearly report (or reflection insight). Reports are never overwritten: saving one for a ' +
       'period that has one adds a new version. Give the spans the report rests on as evidence.',
     inputSchema: object(
       {

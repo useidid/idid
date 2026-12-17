@@ -99,8 +99,8 @@ const BUILTIN_PLUGIN_COPY: Record<string, { zhName: string; enName: string; zhDe
   'weekly-report': {
     zhName: '周期工作报告',
     enName: 'Periodic Work Report',
-    zhDesc: '基于真实统计与对话记录生成大白话日报/周报/月报，附可点击原文链接。',
-    enDesc: 'Generate a plain-language daily, weekly, or monthly report grounded in exact stats and clickable source links.',
+    zhDesc: '基于真实统计与对话记录生成大白话日报/周报/月报/年报，附可点击原文链接。',
+    enDesc: 'Generate a plain-language daily, weekly, monthly, or annual report grounded in exact stats and clickable source links.',
   },
   'self-mirror': {
     zhName: '协作习惯复盘',

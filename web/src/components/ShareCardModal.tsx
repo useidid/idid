@@ -1,22 +1,44 @@
-import { useEffect, useState } from 'react';
-import { Copy, Download, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronLeft, ChevronRight, Copy, Download, X } from 'lucide-react';
 import {
-  ADHOC_GROUP_ID,
   api,
-  assignDistinctSlots,
   formatLocalDate,
-  isUnknownRepo,
-  shortProject,
   startOfLocalDay,
   startOfLocalMonth,
   startOfLocalWeekMonday,
 } from '../api.ts';
-import type { OverviewResponse, ScopeFilter } from '../api.ts';
+import type { AnnualSummaryResponse, OverviewResponse, ScopeFilter } from '../api.ts';
 import { useI18n } from '../i18n.ts';
-import { AgentMark, getAgentMeta } from './AgentBadge.tsx';
-import { IdidLogo, drawIdidLogoOnCanvas } from './IdidLogo.tsx';
+import {
+  SHARE_CARD_STYLES,
+  ShareCardPreview,
+  buildShareCardModel,
+  renderShareCardCanvas,
+} from './share-card-templates.tsx';
+import type { ShareCardPeriod, ShareCardStyle } from './share-card-templates.tsx';
 
-export type ShareCardPeriod = 'day' | 'week' | 'month' | 'custom';
+export type { ShareCardPeriod, ShareCardStyle } from './share-card-templates.tsx';
+
+const STYLE_STORAGE_KEY = 'idid_share_card_style_v1';
+const VALID_STYLES = new Set<string>(SHARE_CARD_STYLES.map((s) => s.id));
+
+function loadSavedCardStyle(): ShareCardStyle {
+  try {
+    const saved = localStorage.getItem(STYLE_STORAGE_KEY);
+    if (saved && VALID_STYLES.has(saved)) return saved as ShareCardStyle;
+  } catch {
+    // ignore storage errors
+  }
+  return 'classic-light';
+}
+
+function saveCardStyle(style: ShareCardStyle): void {
+  try {
+    localStorage.setItem(STYLE_STORAGE_KEY, style);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface ShareCardModalProps {
   open: boolean;
@@ -30,34 +52,6 @@ interface ShareCardModalProps {
   onClose: () => void;
   onToast: (msg: string) => void;
 }
-
-const LIGHT_PAL = {
-  bg: '#FFFFFF',
-  ink: '#18181B',
-  ink2: '#63636A',
-  ink3: '#9A9AA3',
-  track: '#EFEFF3',
-  line: '#EFEFF3',
-  bar: '#2563EB',
-  night: '#D97706',
-  zero: '#E6E6EB',
-  cats: ['#9A9AA3', '#2563EB', '#169A64', '#D97706', '#7C3AED', '#DC4C64', '#0D9488'],
-  shadow: '0 16px 40px -12px rgba(0,0,0,0.14), 0 0 0 1px rgba(0,0,0,0.06)',
-};
-
-const DARK_PAL = {
-  bg: '#111113',
-  ink: '#F4F4F6',
-  ink2: '#9898A2',
-  ink3: '#63636D',
-  track: '#222227',
-  line: '#222228',
-  bar: '#6096F0',
-  night: '#F59E0B',
-  zero: '#25252B',
-  cats: ['#63636D', '#6096F0', '#34C38F', '#F59E0B', '#A78BFA', '#F4728A', '#2DD4BF'],
-  shadow: '0 22px 54px -14px rgba(0,0,0,0.65), 0 0 0 1px rgba(255,255,255,0.09)',
-};
 
 function periodBounds(period: 'day' | 'week' | 'month', anchorMs: number): { from: number; to: number } {
   if (period === 'day') {
@@ -86,25 +80,60 @@ export function ShareCardModal({
   onClose,
   onToast,
 }: ShareCardModalProps) {
-  const { isEn, bi, fmtDurationLong, fmtFullDate, fmtWeekPeriod, fmtMonthPeriod, fmtPeakHours } = useI18n();
-  const [cardTheme, setCardTheme] = useState<'light' | 'dark'>('light');
+  const i18n = useI18n();
+  const { bi } = i18n;
+  const [cardStyle, setCardStyle] = useState<ShareCardStyle>(loadSavedCardStyle);
   const [period, setPeriod] = useState<ShareCardPeriod>(initialPeriod);
   const [cardScope, setCardScope] = useState<ScopeFilter>(workScope);
   const [activeAnchorMs, setActiveAnchorMs] = useState<number>(initialAnchorMs);
+  const [selectedYear, setSelectedYear] = useState<number>(() => new Date(initialAnchorMs).getFullYear());
+  const [hideProjectNames, setHideProjectNames] = useState(false);
   const [data, setData] = useState<OverviewResponse | null>(initialOverview);
+  const [annualData, setAnnualData] = useState<AnnualSummaryResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [copying, setCopying] = useState(false);
 
+  const loadAnnualSummary = useCallback(
+    async (year: number, nextScope: ScopeFilter, groupBy: 'topic' | 'repo') => {
+      setLoading(true);
+      try {
+        const res = await api.annualSummary({
+          year,
+          gap,
+          groupBy,
+          scope: nextScope,
+        });
+        setAnnualData(res);
+      } catch (err) {
+        onToast(
+          bi(
+            `加载年度画像失败：${(err as Error).message}`,
+            `Failed to load annual summary: ${(err as Error).message}`,
+          ),
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [gap, bi, onToast],
+  );
+
   useEffect(() => {
     if (!open) return;
+    const initYear = new Date(initialAnchorMs).getFullYear();
     setPeriod(initialPeriod);
     setCardScope(workScope);
     setActiveAnchorMs(initialAnchorMs);
+    setSelectedYear(initYear);
     setData(initialOverview);
-  }, [open, initialPeriod, workScope, initialAnchorMs, initialOverview]);
+    setAnnualData(null);
+    if (initialPeriod === 'year') {
+      void loadAnnualSummary(initYear, workScope, initialOverview?.groupBy ?? 'topic');
+    }
+  }, [open, initialPeriod, workScope, initialAnchorMs, initialOverview, loadAnnualSummary]);
 
   const fetchCardOverview = async (
-    nextPeriod: ShareCardPeriod,
+    nextPeriod: Exclude<ShareCardPeriod, 'year'>,
     nextScope: ScopeFilter,
     nextAnchorMs: number,
   ) => {
@@ -133,179 +162,69 @@ export function ShareCardModal({
     }
   };
 
-  const handleSelectPeriod = async (next: 'day' | 'week' | 'month') => {
+  const handleSelectStyle = (next: ShareCardStyle) => {
+    setCardStyle(next);
+    saveCardStyle(next);
+  };
+
+  const handleSelectPeriod = async (next: 'day' | 'week' | 'month' | 'year') => {
     const nowAnchor = Date.now();
     setPeriod(next);
     setActiveAnchorMs(nowAnchor);
+    if (next === 'year') {
+      const curYear = new Date(nowAnchor).getFullYear();
+      setSelectedYear(curYear);
+      await loadAnnualSummary(curYear, cardScope, data?.groupBy ?? initialOverview?.groupBy ?? 'topic');
+      return;
+    }
     await fetchCardOverview(next, cardScope, nowAnchor);
+  };
+
+  const handleSelectYear = async (nextYear: number) => {
+    if (nextYear === selectedYear && annualData?.year === nextYear) return;
+    setSelectedYear(nextYear);
+    await loadAnnualSummary(nextYear, cardScope, data?.groupBy ?? initialOverview?.groupBy ?? 'topic');
   };
 
   const handleSelectScope = async (nextScope: ScopeFilter) => {
     if (nextScope === cardScope) return;
     setCardScope(nextScope);
+    if (period === 'year') {
+      await loadAnnualSummary(selectedYear, nextScope, data?.groupBy ?? initialOverview?.groupBy ?? 'topic');
+      return;
+    }
     await fetchCardOverview(period, nextScope, activeAnchorMs);
   };
 
+  const model = useMemo(
+    () =>
+      buildShareCardModel({
+        period,
+        anchorMs: activeAnchorMs,
+        customLabel,
+        hideProjectNames,
+        overview: data,
+        annual: annualData,
+        fmt: i18n,
+      }),
+    [period, activeAnchorMs, customLabel, hideProjectNames, data, annualData, i18n],
+  );
+
   const showScopeToggle = hasScopeConfig || workScope !== 'all';
+  const isAnnual = period === 'year';
 
-  if (!open || !data) return null;
+  if (!open) return null;
+  if (!isAnnual && !data) return null;
 
-  const dark = cardTheme === 'dark';
-  const pal = dark ? DARK_PAL : LIGHT_PAL;
-
-  const focusHeadline =
-    period === 'day'
-      ? bi('今日专注', "Today's Focus")
-      : period === 'week'
-        ? bi('本周专注', 'This Week')
-        : period === 'month'
-          ? bi('本月专注', 'This Month')
-          : bi('周期专注', 'Focus Period');
-
-  const periodSubtitle = (() => {
-    if (period === 'day') return fmtFullDate(activeAnchorMs);
-    if (period === 'week') {
-      const ws = startOfLocalWeekMonday(activeAnchorMs);
-      return fmtWeekPeriod(ws, ws + 6 * 86_400_000);
-    }
-    if (period === 'month') return fmtMonthPeriod(activeAnchorMs);
-    return customLabel || fmtFullDate(activeAnchorMs);
-  })();
-
-  const rankedGroups = [...data.groups]
-    .filter((g) => g.focusShare > 0 || g.sessions > 0)
-    .sort((a, b) => b.focusShare - a.focusShare || b.sessions - a.sessions);
-  const top3Raw = rankedGroups.slice(0, 3);
-  const isNeutralGroup = (g: { id: string | null; name: string }) =>
-    isUnknownRepo(g.name) || g.id === null || g.id === ADHOC_GROUP_ID;
-  const top3Slots = assignDistinctSlots(top3Raw, (g) => (isNeutralGroup(g) ? null : (g.id ?? g.name)));
-  const top3 = top3Raw.map((g, i) => ({
-    name:
-      isUnknownRepo(g.name)
-        ? bi('未识别仓库', 'No repo')
-        : g.id === ADHOC_GROUP_ID
-          ? bi('临时对话', 'Ad-hoc')
-          : g.id === null && (g.name === '未归类' || g.name === '待归类' || !g.name)
-            ? bi('待归类', 'Unclassified')
-            : data.groupBy === 'repo'
-              ? shortProject(g.name)
-              : g.name,
-    pct: Math.round(g.focusShare),
-    color: pal.cats[isNeutralGroup(g) ? 0 : top3Slots[i] || (i % 6) + 1]!,
-  }));
-  const top3PctSum = top3.reduce((acc, g) => acc + g.pct, 0);
-  const otherGroupsCount = Math.max(0, rankedGroups.length - top3.length);
-  const otherPct = otherGroupsCount > 0 ? Math.max(0, 100 - top3PctSum) : 0;
-  const shareRows =
-    otherPct > 0
-      ? [...top3, { name: bi('其他', 'Other'), pct: otherPct, color: pal.cats[0]! }]
-      : top3;
-
-  const hourly = data.stats.byHour;
-  const maxH = Math.max(...hourly.map((h) => h.humanInputs), 1);
-  const peakText = fmtPeakHours(hourly);
-  const focusLong = fmtDurationLong(data.stats.focus.timeMs);
-  const purePct = Math.round(data.pureThinking.ratio);
-  const subMetricLine = isEn
-    ? `${data.validSessions} ${data.validSessions === 1 ? 'session' : 'sessions'} · ${data.activeHosts} ${data.activeHosts === 1 ? 'machine' : 'machines'} · ${purePct}% Q&A & planning`
-    : `${data.validSessions} 场对话 · 跨 ${data.activeHosts} 台机器 · ${purePct}% 问答与讨论`;
-
-  const renderCardCanvas = (): HTMLCanvasElement | null => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 816;
-    canvas.height = 940;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-
-    const fontStack = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif';
-
-    ctx.fillStyle = pal.bg;
-    ctx.fillRect(0, 0, 816, 940);
-
-    // Top Row: Dynamic Focus Headline (left) + Period Subtitle (right)
-    ctx.fillStyle = pal.ink2;
-    ctx.font = `500 22px ${fontStack}`;
-    ctx.textAlign = 'left';
-    ctx.fillText(focusHeadline, 64, 88);
-
-    ctx.fillStyle = pal.ink3;
-    ctx.font = `400 20px ${fontStack}`;
-    ctx.textAlign = 'right';
-    ctx.fillText(periodSubtitle, 752, 88);
-    ctx.textAlign = 'left';
-
-    // Hero Figure + Sub-metrics
-    ctx.fillStyle = pal.ink;
-    ctx.font = `600 68px ${fontStack}`;
-    ctx.fillText(focusLong, 64, 178);
-
-    ctx.fillStyle = pal.ink2;
-    ctx.font = `400 21px ${fontStack}`;
-    ctx.fillText(subMetricLine, 64, 226);
-
-    // Top Focus Bars (Top-3 + Other remainder if present)
-    const barStep = shareRows.length > 3 ? 66 : 84;
-    shareRows.forEach((g, i) => {
-      const y = 308 + i * barStep;
-      ctx.fillStyle = pal.ink;
-      ctx.font = `500 22px ${fontStack}`;
-      const label = g.name.length > 24 ? `${g.name.slice(0, 24)}…` : g.name;
-      ctx.fillText(label, 64, y);
-
-      ctx.fillStyle = pal.ink2;
-      ctx.textAlign = 'right';
-      ctx.font = `500 21px ${fontStack}`;
-      ctx.fillText(`${g.pct}%`, 752, y);
-      ctx.textAlign = 'left';
-
-      ctx.fillStyle = pal.track;
-      ctx.fillRect(64, y + 14, 688, 10);
-      ctx.fillStyle = g.color;
-      ctx.fillRect(64, y + 14, Math.max(8, Math.round((688 * g.pct) / 100)), 10);
-    });
-
-    // 24h Rhythm (Late night: 00:00–05:00 local time)
-    ctx.fillStyle = pal.ink3;
-    ctx.font = `400 20px ${fontStack}`;
-    ctx.fillText(bi('全天活跃时段', 'Active Hours'), 64, 628);
-    ctx.textAlign = 'right';
-    ctx.fillText(peakText, 752, 628);
-    ctx.textAlign = 'left';
-
-    hourly.forEach((h) => {
-      const v = h.humanInputs;
-      const bh = v > 0 ? Math.max(12, Math.round((v / maxH) * 124)) : 8;
-      const night = h.hour >= 0 && h.hour < 5;
-      ctx.fillStyle = v > 0 ? (night ? pal.night : pal.bar) : pal.zero;
-      ctx.fillRect(64 + h.hour * 28.8, 792 - bh, 17, bh);
-    });
-
-    // Minimalist Footer: Dual-layer vector mark + "idid" on left, active agents on right
-    ctx.strokeStyle = pal.line;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(64, 846);
-    ctx.lineTo(752, 846);
-    ctx.stroke();
-
-    drawIdidLogoOnCanvas(ctx, 64, 868, 34, cardTheme);
-
-    ctx.fillStyle = pal.ink;
-    ctx.font = `600 24px ${fontStack}`;
-    ctx.textAlign = 'left';
-    ctx.fillText('idid', 108, 893);
-
-    ctx.fillStyle = pal.ink2;
-    ctx.font = `400 19px ${fontStack}`;
-    ctx.textAlign = 'right';
-    const agentLine = data.agentBreakdown.map((a) => getAgentMeta(a.agent).short).join(' · ');
-    ctx.fillText(agentLine, 752, 893);
-
-    return canvas;
-  };
+  const availableYears = annualData?.availableYears ?? [];
+  const yearIdx = availableYears.indexOf(selectedYear);
+  const olderYear: number | null =
+    yearIdx >= 0 && yearIdx < availableYears.length - 1 ? (availableYears[yearIdx + 1] ?? null) : null;
+  const newerYear: number | null = yearIdx > 0 ? (availableYears[yearIdx - 1] ?? null) : null;
 
   const copyImage = async () => {
-    const canvas = renderCardCanvas();
+    if (!model) return;
+    const canvas = renderShareCardCanvas(model, cardStyle);
     if (!canvas) return;
     if (
       typeof navigator === 'undefined' ||
@@ -339,292 +258,294 @@ export function ShareCardModal({
   };
 
   const exportPng = () => {
-    const canvas = renderCardCanvas();
+    if (!model) return;
+    const canvas = renderShareCardCanvas(model, cardStyle);
     if (!canvas) return;
     const a = document.createElement('a');
-    a.download = `idid-${period}-${formatLocalDate(activeAnchorMs)}-${cardTheme}.png`;
+    a.download = isAnnual
+      ? `idid-${annualData?.year ?? selectedYear}-${cardStyle}.png`
+      : `idid-${period}-${formatLocalDate(activeAnchorMs)}-${cardStyle}.png`;
     a.href = canvas.toDataURL('image/png');
     a.click();
-    onToast(
-      dark
-        ? bi('已保存深色画像卡 PNG', 'Saved dark card PNG')
-        : bi('已保存浅色画像卡 PNG', 'Saved light card PNG'),
-    );
+    const styleMeta = SHARE_CARD_STYLES.find((s) => s.id === cardStyle);
+    const label = styleMeta ? bi(styleMeta.zhLabel, styleMeta.enLabel) : cardStyle;
+    onToast(bi(`已保存「${label}」画像卡 PNG`, `Saved ${label} card PNG`));
   };
+
+  const canExport = Boolean(model) && !loading;
 
   return (
     <div className="overlay-mask" onClick={onClose}>
-      <div className="modal-sheet" style={{ maxWidth: showScopeToggle ? 590 : 530 }} onClick={(e) => e.stopPropagation()}>
-        <div
-          className="hair-b"
-          style={{
-            padding: '13px 20px',
-            display: 'flex',
-            flexWrap: 'nowrap',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
-            <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{bi('画像卡', 'Share Card')}</h3>
-            <div className="mac-seg" role="tablist" aria-label={bi('切换画像卡周期', 'Card period')}>
-              {(
-                [
-                  ['day', bi('今日', 'Today')],
-                  ['week', bi('本周', 'Week')],
-                  ['month', bi('本月', 'Month')],
-                ] as const
-              ).map(([p, label]) => (
-                <button
-                  key={p}
-                  type="button"
-                  role="tab"
-                  aria-selected={period === p}
-                  className={`mac-seg-btn ${period === p ? 'on' : ''}`}
-                  disabled={loading}
-                  onClick={() => void handleSelectPeriod(p)}
-                >
-                  {label}
-                </button>
-              ))}
+      <div
+        className="share-split-sheet"
+        data-testid="share-card-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Left Stage: Pure floating card preview */}
+        <div className="share-split-stage thin-scroll">
+          {model ? (
+            <ShareCardPreview model={model} style={cardStyle} loading={loading} />
+          ) : (
+            <div style={{ padding: '48px 0', textAlign: 'center', fontSize: 13, color: 'var(--ink-3)' }}>
+              {bi('正在汇总画像数据…', 'Loading share card…')}
             </div>
-            {showScopeToggle && (
+          )}
+        </div>
+
+        {/* Right Control Panel */}
+        <aside className="share-split-panel thin-scroll">
+          {/* Header */}
+          <div
+            className="hair-b"
+            style={{
+              padding: '13px 16px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <h3 style={{ margin: 0, fontSize: 14.5, fontWeight: 600 }}>{bi('画像卡', 'Share Card')}</h3>
+            <button
+              type="button"
+              className="mac-icon-btn"
+              style={{ flexShrink: 0 }}
+              onClick={onClose}
+              title={bi('关闭', 'Close')}
+            >
+              <X size={15} strokeWidth={1.6} />
+            </button>
+          </div>
+
+          {/* Controls Stack */}
+          <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 16, flex: 1 }}>
+            {/* 1. Time Period */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--ink-3)' }}>
+                {bi('时间周期', 'Period')}
+              </span>
               <div
                 className="mac-seg"
-                data-testid="share-card-scope-seg"
                 role="tablist"
-                aria-label={bi('筛选画像卡范围', 'Card scope')}
+                aria-label={bi('切换画像卡周期', 'Card period')}
+                style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}
               >
                 {(
                   [
-                    ['all', bi('全部', 'All')],
-                    ['work', bi('工作', 'Work')],
-                    ['personal', bi('个人', 'Personal')],
+                    ['day', bi('今日', 'Day')],
+                    ['week', bi('本周', 'Week')],
+                    ['month', bi('本月', 'Month')],
+                    ['year', bi('今年', 'Year')],
                   ] as const
-                ).map(([s, label]) => (
+                ).map(([p, label]) => (
                   <button
-                    key={s}
+                    key={p}
                     type="button"
                     role="tab"
-                    aria-selected={cardScope === s}
-                    className={`mac-seg-btn ${cardScope === s ? 'on' : ''}`}
+                    data-share-period={p}
+                    aria-selected={period === p}
+                    className={`mac-seg-btn ${period === p ? 'on' : ''}`}
+                    style={{ padding: '0 4px', fontSize: 12 }}
                     disabled={loading}
-                    onClick={() => void handleSelectScope(s)}
+                    onClick={() => void handleSelectPeriod(p)}
                   >
                     {label}
                   </button>
                 ))}
               </div>
-            )}
-            <div className="mac-seg">
-              <button
-                type="button"
-                className={`mac-seg-btn ${!dark ? 'on' : ''}`}
-                onClick={() => setCardTheme('light')}
-              >
-                {bi('浅色', 'Light')}
-              </button>
-              <button
-                type="button"
-                className={`mac-seg-btn ${dark ? 'on' : ''}`}
-                onClick={() => setCardTheme('dark')}
-              >
-                {bi('深色', 'Dark')}
-              </button>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="mac-icon-btn"
-            style={{ flexShrink: 0 }}
-            onClick={onClose}
-            title={bi('关闭', 'Close')}
-          >
-            <X size={15} strokeWidth={1.6} />
-          </button>
-        </div>
 
-        <div
-          className="thin-scroll modal-scroll-body"
-          style={{
-            padding: 24,
-            background: 'var(--subtle)',
-            gap: 18,
-          }}
-        >
-          {/* Collectible Postcard Preview */}
-          <div
-            className="share-card-preview"
-            style={{
-              maxWidth: 408,
-              width: '100%',
-              margin: '0 auto',
-              borderRadius: 12,
-              padding: 28,
-              background: pal.bg,
-              color: pal.ink,
-              boxShadow: pal.shadow,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 22,
-              opacity: loading ? 0.65 : 1,
-              transition: 'background 150ms ease, color 150ms ease, opacity 120ms ease',
-            }}
-          >
-            {/* Dynamic Top Bar: Focus Label + Period */}
-            <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 }}>
-              <span style={{ fontSize: 12.5, fontWeight: 500, color: pal.ink2 }}>{focusHeadline}</span>
-              <span className="num" style={{ fontSize: 11.5, color: pal.ink3 }}>
-                {periodSubtitle}
+              {/* Compact Year Stepper when multiple years exist */}
+              {isAnnual && availableYears.length > 1 && (
+                <div
+                  data-testid="share-card-year-picker"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 4,
+                    padding: '3px 6px',
+                    borderRadius: 7,
+                    background: 'var(--subtle)',
+                    border: '1px solid var(--line)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="mac-icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    disabled={loading || olderYear === null}
+                    title={bi('上一年', 'Previous year')}
+                    onClick={() => {
+                      if (olderYear !== null) void handleSelectYear(olderYear);
+                    }}
+                  >
+                    <ChevronLeft size={14} strokeWidth={1.7} />
+                  </button>
+                  <span className="num" style={{ fontSize: 12.5, fontWeight: 550, color: 'var(--ink)' }}>
+                    {bi(`${selectedYear} 年`, `${selectedYear}`)}
+                  </span>
+                  <button
+                    type="button"
+                    className="mac-icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    disabled={loading || newerYear === null}
+                    title={bi('下一年', 'Next year')}
+                    onClick={() => {
+                      if (newerYear !== null) void handleSelectYear(newerYear);
+                    }}
+                  >
+                    <ChevronRight size={14} strokeWidth={1.7} />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 2. Style Templates (5 choices with color swatch preview) */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--ink-3)' }}>
+                {bi('风格模板', 'Style')}
               </span>
-            </div>
-
-            {/* Hero Figure & Sub-Metrics */}
-            <div style={{ marginTop: -8 }}>
-              <div
-                className="num"
-                style={{ fontSize: 36, fontWeight: 600, letterSpacing: '-0.03em', lineHeight: 1.12 }}
-              >
-                {focusLong}
-              </div>
-              <div className="num" style={{ fontSize: 12, color: pal.ink2, marginTop: 6 }}>
-                {subMetricLine}
-              </div>
-            </div>
-
-            {shareRows.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {shareRows.map((g, i) => (
-                  <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                      <span className="truncate" style={{ fontWeight: 500, maxWidth: '80%' }}>
-                        {g.name}
-                      </span>
-                      <span className="num" style={{ color: pal.ink2 }}>
-                        {g.pct}%
-                      </span>
-                    </div>
-                    <div style={{ height: 5, borderRadius: 999, overflow: 'hidden', background: pal.track }}>
-                      <div
-                        style={{
-                          height: '100%',
-                          borderRadius: 999,
-                          width: `${Math.max(g.pct, 3)}%`,
-                          background: g.color,
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: pal.ink3 }}>
-                <span>{bi('全天活跃时段', 'Active Hours')}</span>
-                <span className="num">{peakText}</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'flex-end', gap: 3, height: 44 }}>
-                {hourly.map((h) => {
-                  const v = h.humanInputs;
-                  const pct = v > 0 ? Math.max(16, Math.round((v / maxH) * 100)) : 7;
-                  const night = h.hour >= 0 && h.hour < 5;
+              <div className="share-style-grid" role="radiogroup" aria-label={bi('选择画像卡风格', 'Card style')}>
+                {SHARE_CARD_STYLES.map((opt) => {
+                  const active = cardStyle === opt.id;
                   return (
-                    <div
-                      key={h.hour}
-                      style={{
-                        flex: 1,
-                        borderRadius: 2,
-                        height: `${pct}%`,
-                        background: v > 0 ? (night ? pal.night : pal.bar) : pal.zero,
-                        opacity: v > 0 ? 0.88 : 0.8,
-                      }}
-                    />
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      data-share-style={opt.id}
+                      className={`share-style-btn ${active ? 'on' : ''}`}
+                      onClick={() => handleSelectStyle(opt.id)}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 14,
+                          height: 14,
+                          borderRadius: 999,
+                          background: opt.swatchBg,
+                          border: `1.5px solid ${opt.swatchBorder}`,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 5,
+                            height: 5,
+                            borderRadius: 999,
+                            background: opt.swatchAccent,
+                          }}
+                        />
+                      </span>
+                      <span className="truncate">{bi(opt.zhLabel, opt.enLabel)}</span>
+                    </button>
                   );
                 })}
               </div>
             </div>
 
-            {/* Minimalist Footer: Dual-layer vector mark + "idid" on left, active agents on right */}
-            <div
-              className="share-card-footer"
+            {/* 3. Optional Scope Filter */}
+            {showScopeToggle && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--ink-3)' }}>
+                  {bi('统计范围', 'Scope')}
+                </span>
+                <div
+                  className="mac-seg"
+                  data-testid="share-card-scope-seg"
+                  role="tablist"
+                  aria-label={bi('筛选画像卡范围', 'Card scope')}
+                  style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
+                >
+                  {(
+                    [
+                      ['all', bi('全部', 'All')],
+                      ['work', bi('工作', 'Work')],
+                      ['personal', bi('个人', 'Personal')],
+                    ] as const
+                  ).map(([s, label]) => (
+                    <button
+                      key={s}
+                      type="button"
+                      role="tab"
+                      aria-selected={cardScope === s}
+                      className={`mac-seg-btn ${cardScope === s ? 'on' : ''}`}
+                      style={{ padding: '0 4px', fontSize: 12 }}
+                      disabled={loading}
+                      onClick={() => void handleSelectScope(s)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 4. Privacy Toggle */}
+            <label
+              data-testid="share-hide-projects-toggle"
               style={{
-                paddingTop: 14,
-                borderTop: `1px solid ${pal.line}`,
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'space-between',
                 gap: 8,
-                fontSize: 11,
-                color: pal.ink3,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'var(--subtle)',
+                border: '1px solid var(--line)',
+                fontSize: 12.5,
+                color: 'var(--ink-2)',
+                cursor: 'pointer',
+                userSelect: 'none',
               }}
             >
-              <span
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 7,
-                  fontSize: 13.5,
-                  fontWeight: 650,
-                  letterSpacing: '-0.03em',
-                  color: pal.ink,
-                }}
-              >
-                <IdidLogo size={18} theme={cardTheme} />
-                <span>idid</span>
-              </span>
-              <span
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                  justifyContent: 'flex-end',
-                }}
-              >
-                {data.agentBreakdown.map((a) => (
-                  <span
-                    key={a.agent}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: pal.ink2 }}
-                  >
-                    <AgentMark agent={a.agent} size={10} tinted={false} />
-                    <span>{getAgentMeta(a.agent).short}</span>
-                  </span>
-                ))}
-              </span>
-            </div>
+              <input
+                type="checkbox"
+                checked={hideProjectNames}
+                onChange={(e) => setHideProjectNames(e.target.checked)}
+                style={{ accentColor: 'var(--accent)', width: 14, height: 14, margin: 0, cursor: 'pointer' }}
+              />
+              <span>{bi('隐藏项目名', 'Hide project names')}</span>
+            </label>
           </div>
 
-          {/* Actions */}
+          {/* 5. Footer Primary Actions */}
           <div
+            className="hair-t"
             style={{
-              maxWidth: 408,
-              width: '100%',
-              margin: '0 auto',
+              padding: '12px 16px',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
+              flexDirection: 'column',
               gap: 8,
-              flexWrap: 'wrap',
             }}
           >
             <button
               type="button"
+              className="mac-btn-primary"
+              data-testid="share-save-png-btn"
+              style={{ width: '100%', height: 34 }}
+              onClick={exportPng}
+              disabled={!canExport}
+            >
+              <Download size={14} strokeWidth={1.7} />
+              <span>{bi('保存 PNG', 'Save PNG')}</span>
+            </button>
+            <button
+              type="button"
               className="mac-btn"
               data-testid="share-copy-image-btn"
+              style={{ width: '100%', height: 32 }}
               onClick={() => void copyImage()}
-              disabled={loading || copying}
+              disabled={!canExport || copying}
             >
               <Copy size={13.5} strokeWidth={1.6} />
               <span>{copying ? bi('复制中…', 'Copying…') : bi('复制图片', 'Copy Image')}</span>
             </button>
-            <button type="button" className="mac-btn-primary" onClick={exportPng} disabled={loading}>
-              <Download size={13.5} strokeWidth={1.6} />
-              <span>{bi('保存 PNG', 'Save PNG')}</span>
-            </button>
           </div>
-        </div>
+        </aside>
       </div>
     </div>
   );

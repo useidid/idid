@@ -21,9 +21,13 @@ import type { CliRunnerId, CliRunnerKind, RunnerConfig, ScopeConfig } from '../c
 import { InputError } from '../errors.ts';
 import { INTERNAL_RUN_MARKER } from '../ingest.ts';
 import { all } from '../schema.ts';
+import { createScopeResolver } from '../scope.ts';
+import { formatLocal } from '../time.ts';
 import type { ScopeFilter } from '../types.ts';
 import type { PromptPlugin } from './plugins.ts';
-import { preparePluginRun } from './plugins.ts';
+import { preparePluginRun, resolveReportKind } from './plugins.ts';
+import { overview } from './read.ts';
+import type { SessionSummary } from './read.ts';
 import { pendingAutoClassifyIds } from './web.ts';
 import { setRunMeta, undoRun } from './write.ts';
 
@@ -144,7 +148,7 @@ function allowedAnalyzersForPlugin(pluginId: string): Set<string> | null {
     case 'self-mirror':
       return new Set(['self-mirror']);
     case 'weekly-report':
-      return new Set(['daily', 'weekly', 'monthly']);
+      return new Set(['daily', 'weekly', 'monthly', 'yearly']);
     default:
       return null;
   }
@@ -2003,6 +2007,209 @@ function buildJobSummary(
   };
 }
 
+export function resolveJobDisplayName(
+  pluginId: string,
+  fallbackName: string,
+  opts: { from?: string; to?: string; lang?: 'zh' | 'en'; topicName?: string } = {},
+): string {
+  const isEn = opts.lang === 'en';
+  if (pluginId === 'weekly-report') {
+    const kind = resolveReportKind(opts.from, opts.to);
+    if (kind === 'daily') return isEn ? 'Daily Report' : '生成日报';
+    if (kind === 'monthly') return isEn ? 'Monthly Report' : '生成月报';
+    if (kind === 'yearly') return isEn ? 'Annual Report' : '生成年报';
+    return isEn ? 'Weekly Report' : '生成周报';
+  }
+  if (pluginId === 'topic-progress') {
+    const name = opts.topicName?.trim();
+    if (name) return isEn ? `Refresh "${name}"` : `更新「${name}」进展`;
+    return isEn ? 'Refresh Topic Progress' : '更新事情进展';
+  }
+  switch (pluginId) {
+    case 'auto-classify':
+      return isEn ? 'Classify New' : '归类新对话';
+    case 'topic-consolidate':
+      return isEn ? 'Reorganize Topics' : '整理全部事情';
+    case 'self-mirror':
+      return isEn ? 'Collaboration Review' : '协作习惯复盘';
+    case 'insight-double-loop':
+      return isEn ? 'Habits & Rules Review' : '复盘习惯与规则';
+    case 'insight-drucker':
+      return isEn ? 'Time & Focus Review' : '复盘时间与投入';
+    case 'insight-munger':
+      return isEn ? 'Decisions & Trade-offs Review' : '复盘决策与取舍';
+    case 'insight-aar':
+      return isEn ? 'Blockers & Habits Review' : '复盘卡点与作息';
+    case 'idid':
+      return isEn ? 'Review Assistant' : '通用回顾助手';
+    default:
+      return fallbackName;
+  }
+}
+
+/**
+ * Safety ceiling for the pre-packed per-batch session list embedded in auto-classify prompts.
+ * Keeps total prompt argv (skill + note + batch list) safely below Windows CreateProcess's 32KB limit
+ * for CLI runners like `agy -p`.
+ */
+export const MAX_AUTO_CLASSIFY_BATCH_BRIEFING_CHARS = 18_000;
+
+export interface AutoClassifyBatchBriefing {
+  markdown: string;
+  sessionIds: string[];
+  count: number;
+}
+
+function stripPromptWrappers(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*$/gi, ' ')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/… \[\+\d+ chars\]$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || null;
+}
+
+function trimText(text: string | null, maxLen: number): string | null {
+  if (!text || maxLen <= 0) return null;
+  return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text;
+}
+
+/**
+ * Builds a compact, deterministic Markdown briefing for an exact slice of pending
+ * auto-classify session IDs so the model can classify them directly without calling `overview`.
+ */
+export function buildAutoClassifyBatchBriefing(
+  db: DatabaseSync,
+  opts: {
+    sessionIds: string[];
+    timezone?: string;
+    scopeConfig?: ScopeConfig;
+    lang?: 'zh' | 'en';
+    maxChars?: number;
+  },
+): AutoClassifyBatchBriefing {
+  if (opts.sessionIds.length === 0) {
+    return { markdown: '', sessionIds: [], count: 0 };
+  }
+
+  // Fetch exact batch IDs WITHOUT `only: 'stale'` so updated_pool open sessions are preserved,
+  // and pass an explicit `limit` to override overview()'s default of 30.
+  const { sessions } = overview(db, {
+    sessionIds: opts.sessionIds,
+    limit: opts.sessionIds.length,
+    textLimit: 8000,
+  });
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const ordered: SessionSummary[] = [];
+  for (const sid of opts.sessionIds) {
+    const item = byId.get(sid);
+    if (item) ordered.push(item);
+  }
+  if (ordered.length === 0) {
+    return { markdown: '', sessionIds: [], count: 0 };
+  }
+
+  const resolver = createScopeResolver(db, opts.scopeConfig);
+  const timezone = opts.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const isEn = opts.lang === 'en';
+  const maxChars = opts.maxChars ?? MAX_AUTO_CLASSIFY_BATCH_BRIEFING_CHARS;
+
+  const rows = ordered.map((s) => {
+    const first = stripPromptWrappers(s.firstInput);
+    const lastRaw = stripPromptWrappers(s.lastInput);
+    const last = lastRaw && lastRaw !== first ? lastRaw : null;
+    const conclusion = stripPromptWrappers(s.lastConclusion);
+    const workScope = resolver.hasScopeConfig ? resolver.resolveSession(s.id).scope : null;
+    return {
+      id: s.id,
+      time: formatLocal(s.lastActiveAt, timezone).slice(0, 16).replace('T', ' '),
+      source: `${s.agent}@${s.host}`,
+      turns: `${s.ownTurns}(${s.humanTurns}h)`,
+      status: s.lastStatus,
+      workScope,
+      project: stripPromptWrappers(s.project),
+      title: stripPromptWrappers(s.title),
+      topics: s.topics.map((t) => t.name),
+      summary: stripPromptWrappers(s.summary),
+      first,
+      last,
+      conclusion,
+    };
+  });
+
+  const header = isEn
+    ? `### Assigned Sessions for This Batch (${rows.length})`
+    : `### 本批待整理会话清单（共 ${rows.length} 条）`;
+
+  const profiles = [
+    { snippetMax: 100, summaryMax: 100, titleMax: 80, projectMax: 80, includeLastInput: true, includeSummary: true, includeConclusion: true },
+    { snippetMax: 60, summaryMax: 60, titleMax: 60, projectMax: 60, includeLastInput: true, includeSummary: true, includeConclusion: true },
+    { snippetMax: 45, summaryMax: 0, titleMax: 50, projectMax: 50, includeLastInput: false, includeSummary: false, includeConclusion: true },
+    { snippetMax: 30, summaryMax: 0, titleMax: 40, projectMax: 40, includeLastInput: false, includeSummary: false, includeConclusion: false },
+    { snippetMax: 0, summaryMax: 0, titleMax: 32, projectMax: 32, includeLastInput: false, includeSummary: false, includeConclusion: false },
+  ];
+
+  const renderWithProfile = (p: (typeof profiles)[number]): string => {
+    const lines: string[] = [header];
+    rows.forEach((r, idx) => {
+      const meta: string[] = [
+        `${idx + 1}. \`${r.id}\``,
+        r.time,
+        r.source,
+        `turns=${r.turns}`,
+        r.status,
+      ];
+      if (r.workScope) meta.push(`scope=${r.workScope}`);
+      const proj = trimText(r.project, p.projectMax);
+      if (proj) meta.push(`proj=${proj}`);
+      const title = trimText(r.title, p.titleMax);
+      if (title) meta.push(`title=${title}`);
+      if (r.topics.length > 0) meta.push(`topics=[${r.topics.join(', ')}]`);
+      lines.push(meta.join(' | '));
+
+      if (p.includeSummary && r.summary) {
+        const s = trimText(r.summary, p.summaryMax);
+        if (s) lines.push(`   - summary: ${s}`);
+      }
+      if (p.snippetMax > 0) {
+        const first = trimText(r.first, p.snippetMax);
+        if (first) lines.push(`   - first: ${first}`);
+        if (p.includeLastInput) {
+          const last = trimText(r.last, p.snippetMax);
+          if (last) lines.push(`   - last: ${last}`);
+        }
+        if (p.includeConclusion) {
+          const reply = trimText(r.conclusion, p.snippetMax);
+          if (reply) lines.push(`   - reply: ${reply}`);
+        }
+      }
+    });
+    return lines.join('\n');
+  };
+
+  let markdown = '';
+  for (const profile of profiles) {
+    const candidate = renderWithProfile(profile);
+    markdown = candidate;
+    if (candidate.length <= maxChars) {
+      return { markdown, sessionIds: rows.map((r) => r.id), count: rows.length };
+    }
+  }
+
+  // Ultimate compact fallback: always keep every sessionId + core fields within budget
+  const minimalLines: string[] = [header];
+  rows.forEach((r, idx) => {
+    const parts = [`${idx + 1}. \`${r.id}\``, r.time, r.source, r.status];
+    if (r.workScope) parts.push(`scope=${r.workScope}`);
+    minimalLines.push(parts.join(' | '));
+  });
+  markdown = minimalLines.join('\n');
+  return { markdown, sessionIds: rows.map((r) => r.id), count: rows.length };
+}
+
 export interface JobManagerOptions {
   db: DatabaseSync;
   dbPath: string;
@@ -2245,34 +2452,49 @@ export class JobManager {
       timezone: this.timezone,
     });
 
-    // Lock the exact pending session IDs at launch so concurrent SSH/scheduled syncs
-    // inserting new sessions mid-run never hijack or inflate remaining counts.
-    const snapshotIds: Set<string> | null =
+    // Lock the exact ordered pending session IDs at launch and slice deterministically
+    // into fixed batches so concurrent background syncs never hijack or inflate counts mid-run.
+    const orderedPendingIds =
       opts.pluginId === 'auto-classify'
-        ? new Set(pendingAutoClassifyIds(this.db, { from: opts.fromMs, to: opts.toMs }))
-        : null;
+        ? pendingAutoClassifyIds(this.db, { from: opts.fromMs, to: opts.toMs })
+        : [];
+    const snapshotIds: Set<string> | null =
+      opts.pluginId === 'auto-classify' ? new Set(orderedPendingIds) : null;
 
-    const countRemaining = (): number => {
+    const batches: string[][] = [];
+    if (opts.pluginId === 'auto-classify' && orderedPendingIds.length > 0) {
+      if (mode === 'continuous') {
+        for (let i = 0; i < orderedPendingIds.length; i += batchSize) {
+          batches.push(orderedPendingIds.slice(i, i + batchSize));
+        }
+      } else {
+        batches.push(orderedPendingIds.slice(0, batchSize));
+      }
+    }
+
+    const getCurrentPendingSet = (): Set<string> => {
+      if (!snapshotIds) return new Set();
+      return new Set(
+        pendingAutoClassifyIds(this.db, {
+          from: opts.fromMs,
+          to: opts.toMs,
+        }),
+      );
+    };
+
+    const countRemainingInSnapshot = (pending: Set<string>): number => {
       if (!snapshotIds) return 0;
-      const currentPending = pendingAutoClassifyIds(this.db, {
-        from: opts.fromMs,
-        to: opts.toMs,
-      });
       let count = 0;
-      for (const sid of currentPending) {
-        if (snapshotIds.has(sid)) count += 1;
+      for (const sid of snapshotIds) {
+        if (pending.has(sid)) count += 1;
       }
       return count;
     };
 
     const initialRemaining = snapshotIds ? snapshotIds.size : null;
-    const initialEstimatedBatches =
-      mode === 'continuous' && initialRemaining !== null
-        ? Math.max(1, Math.ceil(initialRemaining / batchSize))
-        : 1;
-    const maxBatches = Math.min(initialEstimatedBatches + 1, 10);
+    const totalBatches = Math.max(1, batches.length);
     const minMeaningfulProgress = batchSize >= 10 ? 3 : 1;
-    const estimatedBatches = initialEstimatedBatches;
+    const estimatedBatches = mode === 'continuous' ? totalBatches : 1;
 
     const effectiveModelName = model ?? runner.defaultModel ?? 'default';
     const effectiveEffortLabel =
@@ -2284,11 +2506,18 @@ export class JobManager {
       ...(effectiveEffortLabel ? [effectiveEffortLabel] : []),
     ].join(':');
 
+    const displayName = resolveJobDisplayName(prepared.pluginId, prepared.name, {
+      from: opts.from,
+      to: opts.to,
+      lang: opts.lang,
+      topicName: opts.topicName,
+    });
+
     const id = randomUUID();
     const job: RunnerJob = {
       id,
       pluginId: prepared.pluginId,
-      pluginName: prepared.name,
+      pluginName: displayName,
       cli: runner.id,
       model: model ?? runner.defaultModel,
       effort: effectiveEffortLabel ?? (model === null || model === runner.defaultModel ? runner.defaultEffort : null),
@@ -2308,7 +2537,7 @@ export class JobManager {
       startedAt: Date.now(),
       endedAt: null,
       logs: [
-        `启动执行器：${runner.name}（${runner.path}）· 模型：${model ?? runner.defaultModelLabel}${effectiveEffortLabel ? ` · 思考：${effectiveEffortLabel}` : ''}${mode === 'continuous' ? ` · 连续分批（预计 ${estimatedBatches} 批，待整理 ${initialRemaining ?? 0} 条）` : ''}`,
+        `启动执行器：${runner.name}（${runner.path}）· 模型：${model ?? runner.defaultModelLabel}${effectiveEffortLabel ? ` · 思考：${effectiveEffortLabel}` : ''}${mode === 'continuous' ? ` · 连续分批（共 ${estimatedBatches} 批，待整理 ${initialRemaining ?? 0} 条）` : ''}`,
       ],
       runIds: [],
       createdTopicIds: [],
@@ -2330,17 +2559,87 @@ export class JobManager {
     const jobTopicIdsBefore = new Set(all<{ id: string }>(this.db, 'SELECT id FROM topics').map((t) => t.id));
     const cliTsPath = resolveCliEntry(this.repoDir);
     let completedBatchesUsage: JobTokenUsage | null = null;
+    const isEn = opts.lang === 'en';
 
     const launchBatch = (batchNum: number) => {
       if (job.status !== 'running') return;
       const batchRunIdsBefore = new Set(all<{ id: string }>(this.db, 'SELECT id FROM runs').map((r) => r.id));
-      const batchRemainingBefore = opts.pluginId === 'auto-classify' ? countRemaining() : null;
+      const pendingBefore = opts.pluginId === 'auto-classify' ? getCurrentPendingSet() : null;
+      const batchRemainingBefore = pendingBefore ? countRemainingInSnapshot(pendingBefore) : null;
+      const batchIds = opts.pluginId === 'auto-classify' ? (batches[batchNum - 1] ?? []) : [];
+      const targetBatchIds =
+        pendingBefore && batchIds.length > 0 ? batchIds.filter((sid) => pendingBefore.has(sid)) : [];
       let batchUsage: JobTokenUsage | null = null;
 
-      const batchNote =
-        mode === 'continuous'
-          ? `\n当前为连续分批第 ${batchNum} 批（每批最多处理 ${batchSize} 条未审阅对话，处理完这一批后立即结束本次调用；一次性闲聊或无需归类的对话也请调用 link_topics(sessionId, []) 标记已审阅，避免重复拉取）。`
-          : '';
+      // In continuous mode, if every session in this fixed slice has already been handled,
+      // skip spawning a CLI process and move straight to the next slice (or finish).
+      if (mode === 'continuous' && batchIds.length > 0 && targetBatchIds.length === 0) {
+        const remainingNow = batchRemainingBefore ?? 0;
+        this.pushLog(job, `第 ${batchNum}/${totalBatches} 批目标会话已全部处理，跳过空批`);
+        if (remainingNow === 0 || batchNum >= totalBatches) {
+          job.status = 'completed';
+          job.endedAt = Date.now();
+          job.remainingCount = remainingNow;
+          job.phase =
+            remainingNow === 0
+              ? (job.summary?.message ?? `已完成全部 ${totalBatches} 批「${displayName}」`)
+              : `已完成全部 ${totalBatches} 批（本轮已处理 ${job.processedCount} 条，另有 ${remainingNow} 条留待下次整理）`;
+          this.pushLog(
+            job,
+            remainingNow === 0
+              ? `全部批次已完成（共 ${totalBatches} 批，已处理 ${job.processedCount} 条）`
+              : job.phase,
+          );
+          this.emit(job);
+          return;
+        }
+        job.batchIndex = batchNum + 1;
+        job.phase = `第 ${batchNum}/${totalBatches} 批无需处理，开始第 ${job.batchIndex}/${totalBatches} 批（剩 ${remainingNow} 条）…`;
+        this.emit(job);
+        launchBatch(job.batchIndex);
+        return;
+      }
+
+      let batchNote = '';
+      if (opts.pluginId === 'auto-classify' && targetBatchIds.length > 0) {
+        const briefing = buildAutoClassifyBatchBriefing(this.db, {
+          sessionIds: targetBatchIds,
+          timezone: this.timezone,
+          scopeConfig: opts.scopeConfig,
+          lang: opts.lang,
+        });
+        if (briefing.count > 0) {
+          if (isEn) {
+            const batchHeader =
+              mode === 'continuous'
+                ? `Batch ${batchNum}/${totalBatches}: the exact ${briefing.count} sessions assigned to this batch are attached below.`
+                : `This batch contains the exact ${briefing.count} sessions attached below.`;
+            batchNote = [
+              '',
+              '---',
+              batchHeader,
+              `Call list_topics first to inspect existing topics. Do NOT call overview to fetch or paginate — process ONLY these ${briefing.count} attached sessions.`,
+              'For every attached session, complete classification via upsert_topic + link_topics (pass links: [] for one-off casual/unlinked chats so they are marked reviewed; use ignore: true only with extreme caution for unmistakable empty/broken 1-turn noise) and write_annotation for substantial sessions. Only call read_session(mode: "dialogue") when attached metadata is genuinely ambiguous. Stop immediately once this batch is saved.',
+              '',
+              briefing.markdown,
+            ].join('\n');
+          } else {
+            const batchHeader =
+              mode === 'continuous'
+                ? `当前为连续分批第 ${batchNum}/${totalBatches} 批：本批指定的 ${briefing.count} 条待整理会话清单已直接附在下方。`
+                : `本次待整理的 ${briefing.count} 条会话清单已直接附在下方。`;
+            batchNote = [
+              '',
+              '---',
+              batchHeader,
+              `请先调用 list_topics 查看已有事情列表。不要调用 overview 重新拉取或翻页，直接且仅处理下方附带的这 ${briefing.count} 条会话。`,
+              '每条会话都请完成归类与入库：按需 upsert_topic 后调用 link_topics（一次性闲聊或无需归类的会话也请传 links: [] 标记已审阅；仅对极度确定的 1 轮报错秒退或无意义单句杂音才极度克制地传 ignore: true），对有实质内容的会话补充 write_annotation；仅当下方摘要与首末句确实不足以判断时，才按需调用 read_session(mode: "dialogue")。处理完这批并入库后立即结束本次调用。',
+              '',
+              briefing.markdown,
+            ].join('\n');
+          }
+        }
+      }
       const markedPrompt = `${INTERNAL_RUN_MARKER}\n${prepared.prompt}${batchNote}`;
 
       const spawnSpec = spec.buildSpawn({
@@ -2469,7 +2768,7 @@ export class JobManager {
             batchRunIdsBefore,
             jobTopicIdsBefore,
             prepared.pluginId,
-            prepared.name,
+            displayName,
             provenanceEngine,
             this.claimedRunIds,
             job.tokenUsage,
@@ -2480,7 +2779,7 @@ export class JobManager {
           for (const rid of batchOutcome.runIds) runSet.add(rid);
           job.runIds = [...runSet];
           job.createdTopicIds = batchOutcome.createdTopicIds;
-          job.summary = buildJobSummary(this.db, job.runIds, job.createdTopicIds, prepared.name);
+          job.summary = buildJobSummary(this.db, job.runIds, job.createdTopicIds, displayName);
         } catch {
           // DB snapshot summary best-effort
         }
@@ -2501,8 +2800,16 @@ export class JobManager {
           return;
         }
 
-        const afterRemaining = opts.pluginId === 'auto-classify' ? countRemaining() : 0;
+        const pendingAfter = opts.pluginId === 'auto-classify' ? getCurrentPendingSet() : null;
+        const afterRemaining = pendingAfter ? countRemainingInSnapshot(pendingAfter) : 0;
         const delta = batchRemainingBefore !== null ? Math.max(0, batchRemainingBefore - afterRemaining) : 0;
+        let batchDoneCount = 0;
+        if (pendingAfter && targetBatchIds.length > 0) {
+          for (const sid of targetBatchIds) {
+            if (!pendingAfter.has(sid)) batchDoneCount += 1;
+          }
+        }
+        const effectiveProgress = Math.max(batchDoneCount, delta);
         if (batchRemainingBefore !== null) {
           job.processedCount += delta;
           job.remainingCount = afterRemaining;
@@ -2512,7 +2819,10 @@ export class JobManager {
         if (job.stopRequested === 'graceful') {
           job.status = 'stopped';
           job.endedAt = Date.now();
-          job.phase = `已完成第 ${batchNum} 批并优雅停止，剩余 ${afterRemaining} 条`;
+          job.phase =
+            mode === 'continuous'
+              ? `已完成第 ${batchNum}/${totalBatches} 批并优雅停止，剩余 ${afterRemaining} 条`
+              : `已完成第 ${batchNum} 批并优雅停止，剩余 ${afterRemaining} 条`;
           this.pushLog(job, job.phase);
           this.emit(job);
           return;
@@ -2522,46 +2832,60 @@ export class JobManager {
         if (mode !== 'continuous') {
           job.status = 'completed';
           job.endedAt = Date.now();
-          job.phase = job.summary?.message ?? `已完成「${prepared.name}」`;
+          job.phase = job.summary?.message ?? `已完成「${displayName}」`;
           this.emit(job);
           return;
         }
 
-        // 3. Continuous mode: check completion or strong anti-spin circuit breaker
+        // 3. Continuous mode: check completion, strong anti-spin circuit breaker, or fixed batch exhaustion
         if (afterRemaining === 0) {
           job.status = 'completed';
           job.endedAt = Date.now();
-          job.phase = job.summary?.message ?? `已完成全部 ${batchNum} 批「${prepared.name}」`;
+          job.phase = job.summary?.message ?? `已完成全部 ${batchNum} 批「${displayName}」`;
           this.pushLog(job, `全部批次已完成（共 ${batchNum} 批，已处理 ${job.processedCount} 条）`);
           this.emit(job);
           return;
         }
 
-        const noRemainingDrop = batchRemainingBefore !== null && afterRemaining >= batchRemainingBefore;
-        const tinyProgress = batchRemainingBefore !== null && delta < minMeaningfulProgress && afterRemaining > 0;
-        const hitBatchCap = batchNum >= maxBatches;
-        if (noRemainingDrop || tinyProgress || hitBatchCap || (batchNewRunIds.length === 0 && batchRemainingBefore === null)) {
+        const noProgress = effectiveProgress === 0 && afterRemaining > 0;
+        const tinyProgress =
+          targetBatchIds.length >= 10 && effectiveProgress < minMeaningfulProgress && afterRemaining > 0;
+        if (noProgress || tinyProgress || (batchNewRunIds.length === 0 && batchRemainingBefore === null)) {
           job.status = 'stopped';
           job.endedAt = Date.now();
-          if (noRemainingDrop) {
-            job.phase = `第 ${batchNum} 批无新增进展，已自动中止（剩余 ${afterRemaining} 条）`;
-            this.pushLog(job, `防空转熔断：第 ${batchNum} 批剩余数未减少（${batchRemainingBefore} -> ${afterRemaining}），已自动停止`);
-          } else if (tinyProgress) {
-            job.phase = `第 ${batchNum} 批推进过慢（仅处理 ${delta} 条），已自动中止（剩余 ${afterRemaining} 条）`;
-            this.pushLog(job, `防空转熔断：第 ${batchNum} 批仅推进 ${delta} 条（阈值 ${minMeaningfulProgress}），避免逐条空转已自动停止`);
+          if (noProgress) {
+            job.phase = `第 ${batchNum}/${totalBatches} 批无新增进展，已自动中止（剩余 ${afterRemaining} 条）`;
+            this.pushLog(
+              job,
+              `防空转熔断：第 ${batchNum}/${totalBatches} 批未推进（本批目标 ${targetBatchIds.length} 条，快照剩余 ${batchRemainingBefore} -> ${afterRemaining}），已自动停止`,
+            );
           } else {
-            job.phase = `已达本轮最大批次上限（${maxBatches} 批），已自动停止（剩余 ${afterRemaining} 条）`;
-            this.pushLog(job, `防空转熔断：已执行 ${batchNum}/${maxBatches} 批，剩余 ${afterRemaining} 条，已自动停止`);
+            job.phase = `第 ${batchNum}/${totalBatches} 批推进过慢（仅处理 ${effectiveProgress} 条），已自动中止（剩余 ${afterRemaining} 条）`;
+            this.pushLog(
+              job,
+              `防空转熔断：第 ${batchNum}/${totalBatches} 批仅推进 ${effectiveProgress} 条（阈值 ${minMeaningfulProgress}），避免逐条空转已自动停止`,
+            );
           }
           this.emit(job);
           return;
         }
 
-        // 4. Advance to next batch!
+        if (batchNum >= totalBatches) {
+          job.status = 'completed';
+          job.endedAt = Date.now();
+          job.phase = `已完成全部 ${totalBatches} 批（本轮已处理 ${job.processedCount} 条，另有 ${afterRemaining} 条留待下次整理）`;
+          this.pushLog(job, job.phase);
+          this.emit(job);
+          return;
+        }
+
+        // 4. Advance to next fixed batch without mutating estimatedBatches
         job.batchIndex = batchNum + 1;
-        job.estimatedBatches = Math.min(maxBatches, batchNum + Math.max(1, Math.ceil(afterRemaining / batchSize)));
-        job.phase = `第 ${batchNum} 批已入库，开始第 ${job.batchIndex}/${job.estimatedBatches} 批（剩 ${afterRemaining} 条）…`;
-        this.pushLog(job, `--- 第 ${batchNum} 批完成，开始第 ${job.batchIndex}/${job.estimatedBatches} 批（剩余 ${afterRemaining} 条）---`);
+        job.phase = `第 ${batchNum}/${totalBatches} 批已入库，开始第 ${job.batchIndex}/${totalBatches} 批（剩 ${afterRemaining} 条）…`;
+        this.pushLog(
+          job,
+          `--- 第 ${batchNum}/${totalBatches} 批完成，开始第 ${job.batchIndex}/${totalBatches} 批（剩余 ${afterRemaining} 条）---`,
+        );
         this.emit(job);
         launchBatch(job.batchIndex);
       });
