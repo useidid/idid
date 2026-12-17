@@ -567,16 +567,23 @@ async function main() {
     assert.ok(calSegText.includes('日') && calSegText.includes('周') && calSegText.includes('月'));
     assert.ok(!calSegText.includes('报告'), `Calendar segmented bar must stay pure 3 tabs, got: ${calSegText}`);
 
-    // ShareCardModal: default light theme + Bauhaus logo + Active Hours + Other remainder + Copy Image (no Copy Text / Local note)
+    // ShareCardModal: default 极简白 (classic-light) + 5-template switch + 今年 annual switch + Bauhaus logo + Copy Image
     await page.getByRole('button', { name: '画像卡' }).click();
+    const shareModal = page.locator('[data-testid="share-card-modal"]');
+    await shareModal.waitFor();
     await page.waitForSelector('.share-card-preview');
     assert.ok(
       (await page.locator('.share-card-preview [data-logo="bauhaus-dlc"]').count()) >= 1,
       'ShareCard preview must render the Bauhaus dot-line-circle logo',
     );
-    const lightBtnClass = await page.locator('.modal-sheet button', { hasText: '浅色' }).getAttribute('class');
-    assert.ok(lightBtnClass?.includes('on'), `ShareCard should default to light theme, got: ${lightBtnClass}`);
-    const shareModalText = await page.locator('.modal-sheet').innerText();
+    const defaultStyleBtn = shareModal.locator('[data-share-style="classic-light"]');
+    assert.ok((await defaultStyleBtn.getAttribute('class'))?.includes('on'), 'ShareCard should default to classic-light (极简白)');
+    assert.equal(await defaultStyleBtn.getAttribute('aria-checked'), 'true');
+    assert.equal(await page.locator('.share-card-preview').getAttribute('data-card-style'), 'classic-light');
+    const shareModalText = await shareModal.innerText();
+    for (const styleLabel of ['极简白', '极简黑', '热敏小票', '极光海报', '终端极客']) {
+      assert.ok(shareModalText.includes(styleLabel), `ShareCard modal missing style "${styleLabel}": ${shareModalText}`);
+    }
     assert.ok(!shareModalText.includes('已自动脱敏'), 'ShareCard modal must not show 已自动脱敏 bottom-left note');
     assert.ok(!shareModalText.includes('复制文案'), 'ShareCard modal must replace 复制文案 with 复制图片');
     const shareText = await page.locator('.share-card-preview').innerText();
@@ -584,6 +591,16 @@ async function main() {
     assert.ok(shareText.includes('全天活跃时段'), `ShareCard should display 全天活跃时段, got: ${shareText}`);
     assert.ok(shareText.includes('问答与讨论'), `ShareCard should display 问答与讨论, got: ${shareText}`);
     assert.ok(!shareText.includes('纯讨论'), `ShareCard must not display 纯讨论, got: ${shareText}`);
+    // Switch to 热敏小票 and 终端极客 templates, then switch period to 今年
+    await shareModal.locator('[data-share-style="receipt"]').click();
+    assert.equal(await page.locator('.share-card-preview').getAttribute('data-card-style'), 'receipt');
+    await shareModal.locator('[data-share-style="terminal"]').click();
+    assert.equal(await page.locator('.share-card-preview').getAttribute('data-card-style'), 'terminal');
+    await defaultStyleBtn.click();
+    assert.equal(await page.locator('.share-card-preview').getAttribute('data-card-style'), 'classic-light');
+    await shareModal.locator('[data-share-period="year"]').click();
+    assert.equal(await shareModal.locator('[data-share-period="year"]').getAttribute('aria-selected'), 'true');
+    await page.waitForSelector('[data-testid="annual-highlights-grid"]');
     const copyImgBtn = page.locator('[data-testid="share-copy-image-btn"]');
     assert.ok(await copyImgBtn.isVisible(), 'ShareCard must expose 复制图片 button');
     assert.ok((await copyImgBtn.innerText()).includes('复制图片'));
@@ -645,21 +662,49 @@ async function main() {
     assert.ok(!reportModalText.includes('经本地 MCP 写回'), 'Report modal must drop defensive MCP writeback patch copy');
     assert.ok(!reportModalText.includes('不会覆盖你手动编辑'), 'Report modal must drop defensive manual-edit patch copy');
     const pickerText = await page.locator('[data-testid="report-period-picker"]').innerText();
-    for (const presetLabel of ['今天', '昨天', '本周', '上周', '本月', '上月', '自定义']) {
-      assert.ok(pickerText.includes(presetLabel), `Report period picker missing preset "${presetLabel}": ${pickerText}`);
+    for (const granLabel of ['日报', '周报', '月报', '年报', '自定义']) {
+      assert.ok(pickerText.includes(granLabel), `Report period picker missing granularity "${granLabel}": ${pickerText}`);
     }
-    await page.locator('[data-report-preset="today"]').click();
-    const dailySummary = await page.locator('[data-testid="report-period-summary"]').innerText();
-    assert.ok(dailySummary.includes('日报'), `Today preset should resolve to 日报, got: ${dailySummary}`);
-    await page.locator('[data-report-preset="this_month"]').click();
-    const monthlySummary = await page.locator('[data-testid="report-period-summary"]').innerText();
-    assert.ok(monthlySummary.includes('月报'), `This Month preset should resolve to 月报, got: ${monthlySummary}`);
-    await page.locator('[data-report-preset="custom"]').click();
+    await page.waitForSelector('[data-testid="report-date-stepper"]');
+    await page.locator('[data-report-granularity="day"]').click();
+    assert.ok(
+      (await page.locator('[data-testid="report-period-badge"]').innerText()).includes('日报'),
+      'Day granularity should show 日报 badge',
+    );
+    const stepNext = page.locator('[data-testid="report-step-next"]');
+    const stepPrev = page.locator('[data-testid="report-step-prev"]');
+    const stepLabel = page.locator('[data-testid="report-stepper-label"]');
+    assert.ok((await stepLabel.innerText()).includes('今天'), 'Day granularity at offset 0 should show 今天');
+    assert.equal(await stepNext.isDisabled(), true, 'Next stepper button should be disabled at offset 0');
+    await stepPrev.click();
+    assert.ok((await stepLabel.innerText()).includes('昨天'), 'Stepping prev from 今天 should show 昨天');
+    assert.equal(await stepNext.isDisabled(), false, 'Next stepper button should enable after stepping prev');
+    await stepNext.click();
+    assert.ok((await stepLabel.innerText()).includes('今天'), 'Stepping next from 昨天 should return to 今天');
+
+    await page.locator('[data-report-granularity="month"]').click();
+    assert.ok(
+      (await page.locator('[data-testid="report-period-badge"]').innerText()).includes('月报'),
+      'Month granularity should show 月报 badge',
+    );
+    assert.ok((await stepLabel.innerText()).includes('本月'), 'Month granularity at offset 0 should show 本月');
+
+    await page.locator('[data-report-granularity="year"]').click();
+    assert.ok(
+      (await page.locator('[data-testid="report-period-badge"]').innerText()).includes('年报'),
+      'Year granularity should show 年报 badge',
+    );
+    assert.ok((await stepLabel.innerText()).includes('今年'), 'Year granularity at offset 0 should show 今年');
+
+    await page.locator('[data-report-granularity="custom"]').click();
     await page.waitForSelector('[data-testid="report-custom-range"]');
     await page.locator('[data-testid="report-custom-start"]').fill('2026-12-01');
     await page.locator('[data-testid="report-custom-end"]').fill('2026-12-12');
     const customMonthly = await page.locator('[data-testid="report-period-summary"]').innerText();
-    assert.ok(customMonthly.includes('共 12 天') && customMonthly.includes('月报'), `Expected 12-day monthly range, got: ${customMonthly}`);
+    assert.ok(
+      customMonthly.includes('12 天') && !customMonthly.includes('共 12 天') && customMonthly.includes('月报'),
+      `Expected 12-day monthly range without "共", got: ${customMonthly}`,
+    );
     await page.locator('[data-testid="report-custom-start"]').fill('2026-12-15');
     await page.locator('[data-testid="report-custom-end"]').fill('2026-12-10');
     await page.waitForSelector('[data-testid="report-period-error"]');
@@ -874,10 +919,24 @@ async function main() {
     await page.waitForSelector('.job-dock-panel');
     const headText = await page.locator('[data-testid="job-dock-head-info"]').innerText();
     const bottomText = await page.locator('[data-testid="job-dock-info"]').innerText();
+    assert.ok(headText.includes('复盘时间与投入'), `Expected friendly display name in JobDock header, got: ${headText}`);
+    assert.ok(!headText.includes('insight-drucker'), `JobDock header must not show raw skill slug, got: ${headText}`);
     assert.ok(headText.includes('150.0K tokens'), `Expected 150.0K tokens in expanded header, got: ${headText}`);
     assert.ok(!bottomText.includes('150.0K tokens'), `Expanded bottom bar must not duplicate tokens, got: ${bottomText}`);
     await assertNoHorizontalOverlap('[data-testid="job-dock-head-info"]', '[data-testid="job-dock-head-actions"]', 'JobDock expanded header');
     await assertNoHorizontalOverlap('[data-testid="job-dock-info"]', '[data-testid="job-dock-actions"]', 'JobDock expanded bottom bar');
+
+    // Reopening RunConfirmModal after saving Antigravity CLI must start collapsed on runner-collapsed-row
+    await page.locator('.insight-lens-tab', { hasText: '决策与取舍' }).click();
+    await page.getByRole('button', { name: '生成洞察' }).click();
+    const collapsedRow = page.locator('[data-testid="runner-collapsed-row"]');
+    await collapsedRow.waitFor();
+    const collapsedText = await collapsedRow.innerText();
+    assert.ok(collapsedText.includes('Antigravity CLI') && collapsedText.includes('切换'), `Expected collapsed saved CLI row, got: ${collapsedText}`);
+    await collapsedRow.click();
+    await page.waitForSelector('[data-runner-id="claude"]');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.modal-sheet', { state: 'detached' });
 
     if (process.env.E2E_JOBDOCK_SCREENSHOT) {
       await page.screenshot({ path: process.env.E2E_JOBDOCK_SCREENSHOT });
