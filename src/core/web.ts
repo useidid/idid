@@ -15,7 +15,7 @@ import type { Config, ScopeConfig } from '../config.ts';
 import { InputError } from '../errors.ts';
 import { canonicalRepo } from '../repo.ts';
 import { all, get } from '../schema.ts';
-import { createScopeResolver } from '../scope.ts';
+import { createScopeResolver, hasScopeConfigConfigured } from '../scope.ts';
 import { eachLocalHour, formatLocal, parseTime } from '../time.ts';
 import type {
   Agent,
@@ -1728,9 +1728,13 @@ export function topicDetail(
      ),
      session_meta AS (
        SELECT agg.sessionId, agg.startedAt, agg.lastActiveAt, agg.ownTurns, agg.humanTurns,
-              (SELECT input_text FROM turns
-                WHERE session_id = agg.sessionId AND initiator = 'human' ORDER BY idx ASC LIMIT 1) AS firstInput,
-              last.conclusion_text AS lastConclusion,
+              SUBSTR(
+                (SELECT input_text FROM turns
+                  WHERE session_id = agg.sessionId AND initiator = 'human' ORDER BY idx ASC LIMIT 1),
+                1,
+                800
+              ) AS firstInput,
+              SUBSTR(last.conclusion_text, 1, 1400) AS lastConclusion,
               last.status AS lastStatus
          FROM session_agg agg
          JOIN turns last ON last.session_id = agg.sessionId AND last.idx = agg.lastIdx
@@ -1801,7 +1805,7 @@ export function topicDetail(
   let totalAgentTimeMs = 0;
   let lastActiveAt: Ms | null = null;
 
-  const sessions = dedupedRows.map((r) => {
+  const sessions = dedupedRows.map((r, idx) => {
     const ms = agentTimes.get(r.id) ?? 0;
     totalAgentTimeMs += ms;
     if (lastActiveAt === null || r.lastActiveAt > lastActiveAt) lastActiveAt = r.lastActiveAt;
@@ -1810,11 +1814,12 @@ export function topicDetail(
     repoCounts.set(repoKey, (repoCounts.get(repoKey) ?? 0) + 1);
     const rawSummary = notes.get(`summary ${r.id}`);
     const rawOutcome = notes.get(`outcome ${r.id}`);
+    const isTop = idx < 3;
     return {
       ...r,
       agentTimeMs: ms,
-      firstInput: r.firstInput ? clipAtBoundary(r.firstInput, 600) : null,
-      lastConclusion: r.lastConclusion ? clipAtBoundary(r.lastConclusion, 1200) : null,
+      firstInput: r.firstInput ? clipAtBoundary(r.firstInput, isTop ? 400 : 200) : null,
+      lastConclusion: r.lastConclusion ? clipAtBoundary(r.lastConclusion, isTop ? 800 : 240) : null,
       summary: rawSummary ? ((JSON.parse(rawSummary) as { text?: string }).text ?? null) : null,
       outcome: rawOutcome ? (JSON.parse(rawOutcome) as { state: OutcomeState; note?: string }) : null,
     };
@@ -1826,10 +1831,10 @@ export function topicDetail(
       : all<{ path: string; edits: number; lastEditedAt: Ms | null }>(
           db,
           `SELECT c.target AS path, COUNT(*) AS edits, MAX(COALESCE(c.ended_at, c.started_at, t.started_at)) AS lastEditedAt
-             FROM tool_calls c
-             JOIN turns t ON t.id = c.turn_id
-            WHERE t.session_id IN (SELECT value FROM json_each(?))
-              AND c.category = 'file_edit'
+             FROM (SELECT value AS sid FROM json_each(?)) ids
+            CROSS JOIN turns t ON t.session_id = ids.sid
+            CROSS JOIN tool_calls c ON c.turn_id = t.id
+            WHERE c.category = 'file_edit'
               AND c.target IS NOT NULL AND c.target <> ''
             GROUP BY c.target
             ORDER BY edits DESC, lastEditedAt DESC
@@ -2116,9 +2121,10 @@ export function sourcesStatus(
             SUM(s.kind = 'main') AS mainSessions,
             SUM(s.kind = 'subagent') AS subagentSessions,
             SUM(s.kind = 'system') AS systemSessions,
-            (SELECT COUNT(*) FROM turns t JOIN sessions s2 ON s2.id = t.session_id
-              WHERE s2.host = s.host AND s2.agent = s.agent AND s2.ignored = 0) AS turns
+            COALESCE(SUM(tc.n), 0) AS turns
        FROM sessions s
+       LEFT JOIN (SELECT session_id, COUNT(*) AS n FROM turns GROUP BY session_id) tc
+         ON tc.session_id = s.id
       WHERE s.ignored = 0
       GROUP BY s.host, s.agent
       ORDER BY s.host, s.agent`,
@@ -2165,7 +2171,6 @@ export function sourcesStatus(
       : `npx -y add-mcp "${mcpBaseCmd}" --args --db --args ${JSON.stringify(opts.dbPath)} -n idid -g`;
 
   const scopeCfg = resolvedScopeConfig(opts.config);
-  const scopeResolver = createScopeResolver(db, scopeCfg);
 
   return {
     configPath: opts.configPath,
@@ -2175,7 +2180,7 @@ export function sourcesStatus(
     sshAliases: readSshAliases(opts.sshConfigPath),
     projects,
     scope: scopeCfg,
-    hasScopeConfig: scopeResolver.hasScopeConfig,
+    hasScopeConfig: hasScopeConfigConfigured(db, scopeCfg),
     ignoredSessions: listIgnoredSessions(db),
     mcpInstallCommand,
     mcpConfigExample: {

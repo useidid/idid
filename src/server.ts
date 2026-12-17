@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
@@ -269,23 +270,16 @@ export function createHttpServer(opts: HttpServerOptions): {
     readCache.clear();
   };
 
-  const dbStamp = (): string => {
-    let s1 = '0:0';
-    let s2 = '0:0';
+  const fileStamp = (filePath: string): string => {
     try {
-      const st = statSync(opts.dbPath);
-      s1 = `${st.mtimeMs}:${st.size}`;
+      const st = statSync(filePath);
+      return `${st.mtimeMs}:${st.size}`;
     } catch {
-      // in-memory db in tests
+      return '0:0';
     }
-    try {
-      const st = statSync(`${opts.dbPath}-wal`);
-      s2 = `${st.mtimeMs}:${st.size}`;
-    } catch {
-      // no wal file
-    }
-    return `${readCacheVersion}|${s1}|${s2}`;
   };
+
+  const dbStamp = (): string => `${readCacheVersion}|${fileStamp(opts.dbPath)}|${fileStamp(`${opts.dbPath}-wal`)}`;
 
   const getCachedJson = (key: string, compute: () => unknown): string => {
     const fullKey = `${dbStamp()}|${key}`;
@@ -1514,7 +1508,8 @@ export function createHttpServer(opts: HttpServerOptions): {
 
       if (method === 'GET' && pathname === '/api/runs') {
         const limit = parsePositiveInt(qs.get('limit'), 20, 100);
-        sendJson(res, 200, { runs: recentRuns(reqDb, limit) });
+        const raw = getCachedForReq(`runs|${limit}`, () => ({ runs: recentRuns(reqDb, limit) }));
+        sendRawJson(res, 200, raw);
         return;
       }
 
@@ -1533,26 +1528,32 @@ export function createHttpServer(opts: HttpServerOptions): {
 
       // 8. Sources, Sync, Privacy, Settings & Redact Preview
       if (method === 'GET' && pathname === '/api/sources') {
-        const config = loadServerConfig(opts.configPath);
-        const data = sourcesStatus(reqDb, {
-          configPath: opts.configPath ?? defaultConfigPath(),
-          config,
-          dbPath: opts.dbPath,
-          repoDir,
-          sshConfigPath: opts.sshConfigPath,
+        const cfgPath = opts.configPath ?? defaultConfigPath();
+        const sshPath = opts.sshConfigPath ?? join(homedir(), '.ssh', 'config');
+        const cacheKey = `sources|${fileStamp(cfgPath)}|${fileStamp(sshPath)}|${syncing ? 1 : 0}|${syncState.startedAt ?? 0}|${syncState.finishedAt ?? 0}|${syncState.scannedSessions}|${syncState.agentsDone.length}|${opts.demoMode ? 1 : 0}`;
+        const raw = getCachedForReq(cacheKey, () => {
+          const config = loadServerConfig(opts.configPath);
+          const data = sourcesStatus(reqDb, {
+            configPath: cfgPath,
+            config,
+            dbPath: opts.dbPath,
+            repoDir,
+            sshConfigPath: opts.sshConfigPath,
+          });
+          return {
+            ...data,
+            repoDir,
+            version: packageVersion,
+            updateCheck: resolvedUpdateCheck(config),
+            syncing,
+            syncState,
+            demoMode: Boolean(opts.demoMode),
+            runner: resolvedRunnerConfig(config),
+            detectedRunners: jobs.detect(),
+            schedule: scheduler.status(),
+          };
         });
-        sendJson(res, 200, {
-          ...data,
-          repoDir,
-          version: packageVersion,
-          updateCheck: resolvedUpdateCheck(config),
-          syncing,
-          syncState,
-          demoMode: Boolean(opts.demoMode),
-          runner: resolvedRunnerConfig(config),
-          detectedRunners: jobs.detect(),
-          schedule: scheduler.status(),
-        });
+        sendRawJson(res, 200, raw);
         return;
       }
 

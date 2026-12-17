@@ -71,6 +71,8 @@ export function SettingsModal({
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [data, setData] = useState<SourcesResponse | null>(null);
   const [runs, setRuns] = useState<RecentRunItem[]>([]);
+  const [runsLoading, setRunsLoading] = useState(false);
+  const runsReqRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingSkills, setInstallingSkills] = useState(false);
@@ -98,15 +100,33 @@ export function SettingsModal({
   );
   const [redactedText, setRedactedText] = useState('');
 
-  const loadAll = useCallback(async () => {
+  const loadSources = useCallback(async () => {
     try {
-      const [src, r] = await Promise.all([api.sources(), api.runs(15)]);
+      const src = await api.sources();
       setData(src);
-      setRuns(r.runs);
     } catch (err) {
       onToast(bi(`读取设置失败：${(err as Error).message}`, `Failed to load settings: ${(err as Error).message}`));
     }
   }, [onToast, bi]);
+
+  const loadRuns = useCallback(async () => {
+    const reqId = ++runsReqRef.current;
+    setRunsLoading(true);
+    try {
+      const r = await api.runs(15);
+      if (reqId === runsReqRef.current) setRuns(r.runs);
+    } catch (err) {
+      if (reqId === runsReqRef.current) {
+        onToast(
+          bi(`读取分析记录失败：${(err as Error).message}`, `Failed to load action history: ${(err as Error).message}`),
+        );
+      }
+    } finally {
+      if (reqId === runsReqRef.current) setRunsLoading(false);
+    }
+  }, [onToast, bi]);
+
+  const loadAll = loadSources;
 
   useEffect(() => {
     if (!open) return;
@@ -115,8 +135,13 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
-    void loadAll();
-  }, [open, refreshKey, loadAll]);
+    void loadSources();
+  }, [open, refreshKey, loadSources]);
+
+  useEffect(() => {
+    if (!open || tab !== 'mcp') return;
+    void loadRuns();
+  }, [open, tab, refreshKey, loadRuns]);
 
   useEffect(() => {
     if (!open || tab !== 'privacy') return;
@@ -594,7 +619,7 @@ export function SettingsModal({
     try {
       const res = await api.undoRunById(runId);
       onDataChanged();
-      await loadAll();
+      await Promise.all([loadSources(), loadRuns()]);
       onToast(
         bi(
           `已撤销（归属 ${res.topicLinks} · 小结 ${res.annotations} · 报告 ${res.insights}）`,
@@ -842,7 +867,14 @@ export function SettingsModal({
           style={{ padding: 20, gap: 16 }}
         >
           {!data ? (
-            <div style={{ fontSize: 13, color: 'var(--ink-3)' }}>{bi('加载设置中…', 'Loading settings…')}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }} data-testid="settings-loading">
+              <div style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{bi('加载设置中…', 'Loading settings…')}</div>
+              <div className="hair-all" style={{ borderRadius: 9, padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div className="skeleton-bar" style={{ width: '42%', height: 15, borderRadius: 4 }} />
+                <div className="skeleton-bar" style={{ width: '84%', height: 12, borderRadius: 4 }} />
+                <div className="skeleton-bar" style={{ width: '66%', height: 12, borderRadius: 4 }} />
+              </div>
+            </div>
           ) : tab === 'sources' ? (
             <>
               <div className="hair-all" style={{ borderRadius: 9, overflow: 'hidden', flexShrink: 0 }}>
@@ -2128,7 +2160,11 @@ export function SettingsModal({
                 <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>
                   {bi('AI 自动整理记录（可撤销）', 'AI Action History')}
                 </div>
-                {runs.length === 0 ? (
+                {runsLoading && runs.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>
+                    {bi('加载分析记录中…', 'Loading action history…')}
+                  </div>
+                ) : runs.length === 0 ? (
                   <div style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>
                     {bi('暂无分析写入记录。', 'No analysis runs recorded yet.')}
                   </div>

@@ -364,18 +364,31 @@ export function setSessionIgnored(
 export function listIgnoredSessions(db: DatabaseSync, limit = 200): IgnoredSessionItem[] {
   return all<IgnoredSessionItem>(
     db,
-    `SELECT s.id, s.title, s.agent, s.host,
-            COALESCE(s.repo_url, s.cwd) AS project,
-            COALESCE(o.started_at, 0) AS startedAt,
-            COALESCE(o.last_active_at, 0) AS lastActiveAt,
-            COALESCE(o.turn_count, 0) AS ownTurns,
-            SUBSTR(o.first_input, 1, 120) AS firstInput,
-            s.ignored_source AS ignoredSource,
-            s.ignored_at AS ignoredAt
-       FROM sessions s
-       LEFT JOIN session_overview o ON o.session_id = s.id
-      WHERE s.kind = 'main' AND s.ignored = 1
-      ORDER BY COALESCE(s.ignored_at, 0) DESC, COALESCE(o.last_active_at, 0) DESC, s.id
+    `WITH ignored_sessions AS (
+       SELECT id, title, agent, host, COALESCE(repo_url, cwd) AS project,
+              ignored_source AS ignoredSource, ignored_at AS ignoredAt
+         FROM sessions
+        WHERE kind = 'main' AND ignored = 1
+     ),
+     turn_agg AS (
+       SELECT t.session_id AS sessionId,
+              MIN(t.started_at) AS startedAt,
+              MAX(COALESCE(t.ended_at, t.started_at)) AS lastActiveAt,
+              COUNT(*) AS ownTurns
+         FROM ignored_sessions ig
+        CROSS JOIN turns t ON t.session_id = ig.id
+        GROUP BY t.session_id
+     )
+     SELECT ig.id, ig.title, ig.agent, ig.host, ig.project,
+            COALESCE(ta.startedAt, 0) AS startedAt,
+            COALESCE(ta.lastActiveAt, 0) AS lastActiveAt,
+            COALESCE(ta.ownTurns, 0) AS ownTurns,
+            SUBSTR((SELECT input_text FROM turns WHERE session_id = ig.id AND initiator = 'human' ORDER BY idx ASC LIMIT 1), 1, 120) AS firstInput,
+            ig.ignoredSource,
+            ig.ignoredAt
+       FROM ignored_sessions ig
+       LEFT JOIN turn_agg ta ON ta.sessionId = ig.id
+      ORDER BY COALESCE(ig.ignoredAt, 0) DESC, COALESCE(ta.lastActiveAt, 0) DESC, ig.id
       LIMIT ?`,
     limit,
   );

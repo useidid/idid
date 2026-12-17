@@ -239,6 +239,11 @@ CREATE INDEX IF NOT EXISTS sessions_kind ON sessions (kind, id);
 CREATE INDEX IF NOT EXISTS sessions_ignored ON sessions (ignored, kind, id);
 CREATE INDEX IF NOT EXISTS tool_calls_turn_span ON tool_calls (turn_id, started_at, ended_at);
 CREATE INDEX IF NOT EXISTS tool_calls_turn_cat ON tool_calls (turn_id, category, ok, approved_by);
+CREATE INDEX IF NOT EXISTS tool_calls_file_edit ON tool_calls (turn_id, target, ended_at, started_at) WHERE category = 'file_edit';
+CREATE INDEX IF NOT EXISTS runs_created_at ON runs (created_at DESC);
+CREATE INDEX IF NOT EXISTS topic_links_run ON topic_links (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS annotations_run ON annotations (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS insights_run ON insights (run_id) WHERE run_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS stalled_dismissals (
   topic_id                 TEXT PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
   dismissed_last_active_at INTEGER NOT NULL,

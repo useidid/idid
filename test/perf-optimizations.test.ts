@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { ScopeConfig } from '../src/config.ts';
 import { activeStretches, workedIn } from '../src/core/agent-time.ts';
-import { topicDetail, topicTree } from '../src/core/web.ts';
-import { compactDatabase, listTopicsCatalog, setTopicLinks, upsertTopic } from '../src/core/write.ts';
+import { recentRuns, sourcesStatus, topicDetail, topicTree } from '../src/core/web.ts';
+import {
+  compactDatabase,
+  listIgnoredSessions,
+  listTopicsCatalog,
+  setTopicLinks,
+  upsertTopic,
+} from '../src/core/write.ts';
 import { openDatabase } from '../src/schema.ts';
 import { createScopeResolver, hasScopeConfigConfigured } from '../src/scope.ts';
+import { createHttpServer } from '../src/server.ts';
 import { call, ms, rows, seed, turn } from './helpers.ts';
 
 const REPO_DIR = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -347,4 +354,231 @@ test('compactDatabase clears only codex system input_text, preserves tokens, and
   });
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stdout, /0 prompts to clear/);
+});
+
+test('topicDetail truncates sessions beyond top 3 and preserves top-3 budgets and modifiedFiles', (t) => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+
+  const topic = upsertTopic(db, { name: 'Big Topic', source: 'user' });
+  const longInput = 'i'.repeat(1600);
+  const longConclusion = 'c'.repeat(2000);
+  const links: { sessionId: string; links: { topicId: string }[] }[] = [];
+
+  for (let i = 1; i <= 5; i += 1) {
+    const tools =
+      i >= 4
+        ? [
+            call(`edit-${i}`, 'file_edit', { target: 'src/a.ts', startedAt: ms(i * 100), endedAt: ms(i * 100 + 1) }),
+            call(`read-${i}`, 'file_read', { target: 'src/b.ts', startedAt: ms(i * 100), endedAt: ms(i * 100 + 1) }),
+          ]
+        : [];
+    const sid = seed(db, `big-${i}`, [
+      turn(`bt-${i}`, i * 100, i * 100 + 10, {
+        inputText: longInput,
+        conclusionText: longConclusion,
+        toolCalls: tools,
+      }),
+    ]);
+    links.push({ sessionId: sid, links: [{ topicId: topic.id }] });
+  }
+  setTopicLinks(db, { source: 'user', engine: 'test', sessions: links });
+
+  const detail = topicDetail(db, topic.id);
+  assert.equal(detail.sessions.length, 5);
+  // Ordered newest first: big-5, big-4, big-3 keep 400/800; big-2, big-1 tighten to 200/240.
+  for (let idx = 0; idx < 3; idx += 1) {
+    const s = detail.sessions[idx]!;
+    assert.ok(s.firstInput && s.firstInput.length >= 400 && s.firstInput.length <= 402, `top ${idx} firstInput`);
+    assert.ok(
+      s.lastConclusion && s.lastConclusion.length >= 800 && s.lastConclusion.length <= 802,
+      `top ${idx} lastConclusion`,
+    );
+  }
+  for (let idx = 3; idx < 5; idx += 1) {
+    const s = detail.sessions[idx]!;
+    assert.ok(s.firstInput && s.firstInput.length >= 200 && s.firstInput.length <= 202, `tail ${idx} firstInput`);
+    assert.ok(
+      s.lastConclusion && s.lastConclusion.length >= 240 && s.lastConclusion.length <= 242,
+      `tail ${idx} lastConclusion`,
+    );
+  }
+  assert.deepEqual(
+    detail.modifiedFiles.map((f) => ({ path: f.path, edits: f.edits })),
+    [{ path: 'src/a.ts', edits: 2 }],
+  );
+});
+
+test('listIgnoredSessions, sourcesStatus.dbSources, and recentRuns return exact counts', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-sources-stat-'));
+  const dbPath = join(dir, 'idid.db');
+  const db = openDatabase(dbPath);
+  t.after(() => {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const mainLocal = seed(db, 'm-local', [turn('ml-1', 10, 20), turn('ml-2', 30, 40)], {
+    agent: 'claude-code',
+    host: 'local',
+    kind: 'main',
+  });
+  seed(db, 'sub-local', [turn('sl-1', 15, 25)], {
+    agent: 'claude-code',
+    host: 'local',
+    kind: 'subagent',
+    parentId: mainLocal,
+  });
+  seed(db, 'sys-local', [turn('yl-1', 16, 17, { initiator: 'system' })], {
+    agent: 'claude-code',
+    host: 'local',
+    kind: 'system',
+    parentId: mainLocal,
+  });
+  const longIgnoredPrompt = 'z'.repeat(150);
+  const ignWithTurns = seed(
+    db,
+    'ign-1',
+    [turn('ig-1', 100, 110, { inputText: longIgnoredPrompt }), turn('ig-2', 120, 150)],
+    { agent: 'claude-code', host: 'local', kind: 'main' },
+  );
+  db.prepare("UPDATE sessions SET ignored = 1, ignored_source = 'user', ignored_at = 5000 WHERE id = ?").run(ignWithTurns);
+
+  const ignZero = 'claude-code:ign-zero';
+  db.prepare(
+    `INSERT INTO sessions (id, agent, native_id, host, kind, ignored, ignored_source, ignored_at)
+     VALUES (?, 'claude-code', 'ign-zero', 'local', 'main', 1, 'model', 4000)`,
+  ).run(ignZero);
+
+  seed(db, 'm-remote', [turn('mr-1', 1, 2), turn('mr-2', 3, 4), turn('mr-3', 5, 6)], {
+    agent: 'codex',
+    host: 'remote-1',
+    kind: 'main',
+  });
+
+  const ignored = listIgnoredSessions(db);
+  assert.equal(ignored.length, 2);
+  assert.deepEqual(
+    ignored.map((r) => ({
+      id: r.id,
+      ownTurns: r.ownTurns,
+      startedAt: r.startedAt,
+      lastActiveAt: r.lastActiveAt,
+      firstInputLen: r.firstInput?.length ?? null,
+    })),
+    [
+      { id: ignWithTurns, ownTurns: 2, startedAt: ms(100), lastActiveAt: ms(150), firstInputLen: 120 },
+      { id: ignZero, ownTurns: 0, startedAt: 0, lastActiveAt: 0, firstInputLen: null },
+    ],
+  );
+
+  const status = sourcesStatus(db, {
+    configPath: join(dir, 'config.json'),
+    config: { hosts: null, privacy: [] },
+    dbPath,
+    repoDir: REPO_DIR,
+    sshConfigPath: join(dir, 'missing-ssh-config'),
+  });
+  assert.deepEqual(
+    status.dbSources.map((s) => ({
+      host: s.host,
+      agent: s.agent,
+      main: s.mainSessions,
+      sub: s.subagentSessions,
+      sys: s.systemSessions,
+      noise: s.filteredNoise,
+      turns: s.turns,
+    })),
+    [
+      { host: 'local', agent: 'claude-code', main: 1, sub: 1, sys: 1, noise: 2, turns: 4 },
+      { host: 'remote-1', agent: 'codex', main: 1, sub: 0, sys: 0, noise: 0, turns: 3 },
+    ],
+  );
+
+  const topic = upsertTopic(db, { name: 'Run Topic', source: 'user' });
+  db.prepare(`INSERT INTO runs (id, analyzer, engine, session_id, created_at) VALUES ('r-1', 'auto', 'mcp:t', ?, 100)`).run(
+    mainLocal,
+  );
+  db.prepare(`INSERT INTO runs (id, analyzer, engine, session_id, created_at) VALUES ('r-2', 'report', 'mcp:t', NULL, 200)`).run();
+  db.prepare(
+    `INSERT INTO topic_links (id, topic_id, session_id, source, run_id, created_at) VALUES ('tl-r1', ?, ?, 'model', 'r-1', 100)`,
+  ).run(topic.id, mainLocal);
+  db.prepare(
+    `INSERT INTO annotations (id, kind, session_id, value, source, run_id, created_at) VALUES ('a-r1', 'summary', ?, '{"text":"ok"}', 'model', 'r-1', 100)`,
+  ).run(mainLocal);
+  db.prepare(
+    `INSERT INTO insights (id, kind, period_start, period_end, body, basis, source, run_id, created_at, scope)
+     VALUES ('i-r2', 'daily', 0, 1000, 'hi', '{"spans":[],"stats":{"timezone":"UTC","presenceGapMinutes":10}}', 'model', 'r-2', 200, 'all')`,
+  ).run();
+
+  const runs = recentRuns(db, 15);
+  assert.deepEqual(
+    runs.map((r) => ({ id: r.id, topicLinks: r.topicLinks, annotations: r.annotations, insights: r.insights })),
+    [
+      { id: 'r-2', topicLinks: 0, annotations: 0, insights: 1 },
+      { id: 'r-1', topicLinks: 1, annotations: 1, insights: 0 },
+    ],
+  );
+});
+
+test('GET /api/sources cache invalidates immediately when config or ssh config changes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'idid-sources-cache-'));
+  const dbPath = join(dir, 'idid.db');
+  const configPath = join(dir, 'config.json');
+  const sshConfigPath = join(dir, 'ssh_config');
+  writeFileSync(configPath, JSON.stringify({ privacy: [] }));
+  writeFileSync(sshConfigPath, 'Host box-one\n');
+  const db = openDatabase(dbPath);
+  const { server } = createHttpServer({ db, dbPath, configPath, sshConfigPath, enableScheduler: false });
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  const firstRes = await fetch(`${base}/api/sources`);
+  assert.equal(firstRes.status, 200);
+  const first = (await firstRes.json()) as {
+    updateCheck: boolean;
+    sshAliases: string[];
+  };
+  assert.equal(first.updateCheck, true);
+  assert.deepEqual(first.sshAliases, ['box-one']);
+
+  // Second request populates/hits cache cleanly.
+  const cached = (await (await fetch(`${base}/api/sources`)).json()) as { updateCheck: boolean };
+  assert.equal(cached.updateCheck, true);
+
+  // Updating settings via HTTP immediately invalidates /api/sources cache.
+  const patchRes = await fetch(`${base}/api/config/settings`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ updateCheck: false }),
+  });
+  assert.equal(patchRes.status, 200);
+  const afterPatch = (await (await fetch(`${base}/api/sources`)).json()) as { updateCheck: boolean };
+  assert.equal(afterPatch.updateCheck, false);
+
+  // Out-of-band ssh config edit also invalidates cache via fileStamp.
+  writeFileSync(sshConfigPath, 'Host box-one\nHost box-two\n');
+  const future = new Date(Date.now() + 5000);
+  utimesSync(sshConfigPath, future, future);
+  const afterSsh = (await (await fetch(`${base}/api/sources`)).json()) as { sshAliases: string[] };
+  assert.deepEqual(afterSsh.sshAliases, ['box-one', 'box-two']);
+
+  const runsRes = (await (await fetch(`${base}/api/runs?limit=5`)).json()) as { runs: unknown[] };
+  assert.deepEqual(runsRes.runs, []);
 });

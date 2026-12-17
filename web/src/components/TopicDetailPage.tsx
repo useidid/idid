@@ -80,6 +80,27 @@ function depthOf(allTopics: Topic[], id: string): number {
   return d;
 }
 
+const SESSIONS_PAGE_SIZE = 50;
+const MAX_TOPIC_DETAIL_CACHE = 20;
+const topicDetailCache = new Map<string, TopicDetailResponse>();
+
+function readCachedTopicDetail(key: string): TopicDetailResponse | undefined {
+  const hit = topicDetailCache.get(key);
+  if (!hit) return undefined;
+  topicDetailCache.delete(key);
+  topicDetailCache.set(key, hit);
+  return hit;
+}
+
+function writeCachedTopicDetail(key: string, value: TopicDetailResponse): void {
+  topicDetailCache.delete(key);
+  topicDetailCache.set(key, value);
+  if (topicDetailCache.size > MAX_TOPIC_DETAIL_CACHE) {
+    const oldest = topicDetailCache.keys().next().value;
+    if (oldest !== undefined) topicDetailCache.delete(oldest);
+  }
+}
+
 export function TopicDetailPage({
   topicId,
   workScope = 'all',
@@ -96,11 +117,19 @@ export function TopicDetailPage({
   onToast,
 }: TopicDetailPageProps) {
   const { lang, bi, statusLabel, manualBadge, fmtDuration, fmtMonthDay } = useI18n();
-  const [detail, setDetail] = useState<TopicDetailResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [notFound, setNotFound] = useState(false);
+  const currentKey = `${topicId}|${workScope}|${refreshKey}|${lang}`;
+  const sessionScopeKey = `${topicId}|${workScope}`;
+  const [detailState, setDetailState] = useState<{ key: string; data: TopicDetailResponse | null }>(() => {
+    const hit = topicDetailCache.get(currentKey) ?? null;
+    return { key: hit ? currentKey : '', data: hit };
+  });
+  const [failedState, setFailedState] = useState<{ key: string; notFound: boolean } | null>(null);
+  const [visibleState, setVisibleState] = useState<{ scopeKey: string; count: number }>({
+    scopeKey: sessionScopeKey,
+    count: SESSIONS_PAGE_SIZE,
+  });
   const [renaming, setRenaming] = useState(false);
-  const [renameVal, setRenameVal] = useState('');
+  const [renameVal, setRenameVal] = useState(() => topicDetailCache.get(currentKey)?.topic.name ?? '');
   const [addingChild, setAddingChild] = useState(false);
   const [childName, setChildName] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
@@ -114,37 +143,47 @@ export function TopicDetailPage({
   const [expandFiles, setExpandFiles] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
+  const detail = detailState.key === currentKey ? detailState.data : (topicDetailCache.get(currentKey) ?? null);
+  const visibleCount = visibleState.scopeKey === sessionScopeKey ? visibleState.count : SESSIONS_PAGE_SIZE;
+
   useEffect(() => {
     let alive = true;
-    setLoading(true);
-    setNotFound(false);
     setRenaming(false);
     setAddingChild(false);
     setEditingProgress(false);
     setExpandFiles(false);
     setModalMode('none');
+    setFailedState((prev) => (prev?.key === currentKey ? null : prev));
+
+    const cached = readCachedTopicDetail(currentKey);
+    if (cached) {
+      setDetailState((prev) => (prev.key === currentKey && prev.data === cached ? prev : { key: currentKey, data: cached }));
+      setRenameVal(cached.topic.name);
+      return () => {
+        alive = false;
+      };
+    }
+
     api
       .topicDetail(topicId, workScope)
       .then((res) => {
+        writeCachedTopicDetail(currentKey, res);
         if (!alive) return;
-        setDetail(res);
+        setDetailState({ key: currentKey, data: res });
         setRenameVal(res.topic.name);
       })
       .catch((err: Error) => {
         if (!alive) return;
-        setDetail(null);
-        setNotFound(true);
-        if (!/not found/i.test(err.message)) {
+        const isNotFound = /not found/i.test(err.message);
+        setFailedState({ key: currentKey, notFound: isNotFound });
+        if (!isNotFound) {
           onToast(bi(`加载事情详情失败：${err.message}`, `Failed to load topic: ${err.message}`));
         }
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
       });
     return () => {
       alive = false;
     };
-  }, [topicId, workScope, refreshKey, lang, onToast]);
+  }, [currentKey, topicId, workScope, onToast, bi]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -186,10 +225,47 @@ export function TopicDetailPage({
     return { reparentCandidates: reparent, mergeCandidates: merge };
   }, [allTopics, detail]);
 
-  if (loading && !detail) {
+  const hasFailed = detail === null && failedState?.key === currentKey;
+  const notFound = failedState?.key === currentKey ? failedState.notFound : false;
+
+  if (!detail && !hasFailed) {
+    const previewTopic = byId.get(topicId);
     return (
-      <div className="page-detail">
-        <div style={{ fontSize: 13, color: 'var(--ink-3)' }}>{bi('正在加载事情详情…', 'Loading topic…')}</div>
+      <div className="page-detail" data-testid="topic-detail-loading">
+        <header className="hair-b" style={{ paddingBottom: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            {previewTopic ? (
+              <>
+                <TopicGlyph status={previewTopic.status} colorIdx={colorSlot(previewTopic.id)} />
+                <h1 style={{ margin: 0, fontSize: 22, fontWeight: 600, letterSpacing: '-0.025em' }}>
+                  {previewTopic.name}
+                </h1>
+              </>
+            ) : (
+              <div className="skeleton-bar" style={{ width: 220, height: 24, borderRadius: 6 }} />
+            )}
+          </div>
+          <div className="skeleton-bar" style={{ width: 200, height: 14, borderRadius: 4 }} />
+        </header>
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="skeleton-bar" style={{ width: 72, height: 12, borderRadius: 4 }} />
+          <div className="skeleton-bar" style={{ width: '92%', height: 15, borderRadius: 4 }} />
+          <div className="skeleton-bar" style={{ width: '76%', height: 15, borderRadius: 4 }} />
+          <div className="skeleton-bar" style={{ width: '58%', height: 15, borderRadius: 4 }} />
+        </section>
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="skeleton-bar" style={{ width: 110, height: 12, borderRadius: 4 }} />
+          {[0, 1, 2, 3].map((row) => (
+            <div
+              key={row}
+              className={row > 0 ? 'hair-t' : ''}
+              style={{ paddingTop: row > 0 ? 12 : 4, display: 'flex', flexDirection: 'column', gap: 7 }}
+            >
+              <div className="skeleton-bar" style={{ width: `${68 - row * 7}%`, height: 15, borderRadius: 4 }} />
+              <div className="skeleton-bar" style={{ width: `${88 - row * 9}%`, height: 12, borderRadius: 4 }} />
+            </div>
+          ))}
+        </section>
       </div>
     );
   }
@@ -438,7 +514,7 @@ export function TopicDetailPage({
   };
 
   return (
-    <div className="page-detail">
+    <div key={sessionScopeKey} className="page-detail detail-fade-in">
       {/* Breadcrumbs */}
       <nav style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--ink-3)', flexWrap: 'wrap' }}>
         {breadcrumbs.map((b, i) => (
@@ -964,7 +1040,7 @@ export function TopicDetailPage({
           </div>
         ) : (
           <div>
-            {sessions.map((s, idx) => {
+            {sessions.slice(0, visibleCount).map((s, idx) => {
               const snippet = stripMarkdown(s.summary ?? s.lastConclusion ?? s.firstInput);
               const startMd = fmtMonthDay(s.startedAt);
               const endMd = fmtMonthDay(s.lastActiveAt);
@@ -1043,6 +1119,23 @@ export function TopicDetailPage({
                 </div>
               );
             })}
+            {sessions.length > visibleCount && (
+              <div style={{ paddingTop: 12, display: 'flex', justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="mac-btn num"
+                  data-testid="topic-sessions-load-more"
+                  onClick={() =>
+                    setVisibleState({ scopeKey: sessionScopeKey, count: visibleCount + SESSIONS_PAGE_SIZE })
+                  }
+                >
+                  {bi(
+                    `显示更多（还有 ${sessions.length - visibleCount} 条）`,
+                    `Show more (${sessions.length - visibleCount} remaining)`,
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>

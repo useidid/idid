@@ -2932,6 +2932,38 @@ button {
   }
 }
 
+/* ================= SKELETON & DETAIL FADE ================= */
+@keyframes idid-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+@keyframes idid-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.skeleton-bar {
+  background: linear-gradient(90deg, var(--subtle) 25%, var(--hover) 50%, var(--subtle) 75%);
+  background-size: 200% 100%;
+  animation: idid-shimmer 1.4s ease-in-out infinite;
+}
+.detail-fade-in {
+  animation: idid-fade-in 140ms ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-bar,
+  .detail-fade-in {
+    animation: none;
+  }
+}
+
 /* ================= SCROLLBAR ================= */
 .thin-scroll::-webkit-scrollbar {
   width: 6px;

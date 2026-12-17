@@ -1433,7 +1433,7 @@ export async function staticDemoRequest<T>(
 
   if (pathname === '/api/update/status') {
     return {
-      currentVersion: ds.sources.version ?? '0.2.7',
+      currentVersion: ds.sources.version ?? '0.2.8',
       latestVersion: null,
       hasUpdate: false,
       releaseUrl: null,
