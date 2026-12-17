@@ -11,7 +11,7 @@ import type { Agent } from '../src/types.ts';
 test('another machine is only read from, over ssh that never waits for a password', () => {
   const args = rsyncArgs('antigravity', 'mac:.gemini/antigravity', '/home/me/.idid/mirrors/mac/antigravity');
   assert.deepEqual(args, [
-    '-rt',
+    '-rtz',
     '--delete',
     '-e',
     'ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4',

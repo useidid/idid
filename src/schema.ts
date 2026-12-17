@@ -237,6 +237,8 @@ CREATE INDEX IF NOT EXISTS turns_human_started ON turns (started_at, session_id,
 CREATE INDEX IF NOT EXISTS turns_interrupted_ended ON turns (ended_at, session_id, id) WHERE status = 'interrupted' AND ended_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_kind ON sessions (kind, id);
 CREATE INDEX IF NOT EXISTS sessions_ignored ON sessions (ignored, kind, id);
+CREATE INDEX IF NOT EXISTS tool_calls_turn_span ON tool_calls (turn_id, started_at, ended_at);
+CREATE INDEX IF NOT EXISTS tool_calls_turn_cat ON tool_calls (turn_id, category, ok, approved_by);
 CREATE TABLE IF NOT EXISTS stalled_dismissals (
   topic_id                 TEXT PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
   dismissed_last_active_at INTEGER NOT NULL,
@@ -248,7 +250,9 @@ export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
     // The wait is for a collection run and an MCP server writing at the same moment.
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    db.exec(
+      'PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;',
+    );
     const { user_version: version } = db.prepare('PRAGMA user_version').get() as {
       user_version: number;
     };

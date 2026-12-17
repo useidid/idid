@@ -928,6 +928,7 @@ export function App() {
           {route === 'reports' && (
             <ReportsPage
               refreshKey={refreshKey}
+              gap={gap}
               workScope={workScope}
               demoMode={demoMode}
               defaultPreset={

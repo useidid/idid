@@ -38,6 +38,24 @@ function collect(rows: { key: string; a: Ms | null; b: Ms | null }[]): Marks {
   return marks;
 }
 
+function sliceStrictlyBetween(sorted: Ms[], loExcl: Ms, hiExcl: Ms): Ms[] | undefined {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! <= loExcl) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = lo;
+  hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < hiExcl) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > start ? sorted.slice(start, lo) : undefined;
+}
+
 /**
  * Returns, for a turn, the stretches the agent worked in it. Something is known
  * to have happened when one of the turn's tool calls started or ended, and when
@@ -51,76 +69,93 @@ export function workedIn(
   turns: string,
   ...params: (string | number)[]
 ): (turn: { id: string; sessionId: string; startedAt: Ms; endedAt: Ms }) => [Ms, Ms][] {
-  const own = collect(
-    all(
-      db,
-      `SELECT turn_id AS key, started_at AS a, ended_at AS b FROM tool_calls WHERE turn_id IN (${turns})`,
-      ...params,
-    ),
-  );
-  // Only walk subagents/system sessions descending from the sessions referenced by `turns`,
-  // then look up their turns and tool calls via indexed session_id / turn_id probes.
-  const underRows = all<{ sessionId: string; above: string }>(
+  // Turns no longer than maxGap cannot have an idle gap cut out of them, so skip loading their marks.
+  const longRows = all<{ id: string; sessionId: string }>(
     db,
-    `WITH RECURSIVE target(id) AS (
-       SELECT DISTINCT session_id FROM turns WHERE id IN (${turns})
-     ),
-     under(session_id, above) AS (
-       SELECT s.id, s.parent_id FROM sessions s
-        WHERE s.kind <> 'main' AND s.parent_id IN (SELECT id FROM target)
-       UNION
-       SELECT s.id, u.above FROM sessions s JOIN under u ON s.parent_id = u.session_id
-        WHERE s.kind <> 'main'
-     )
-     SELECT session_id AS sessionId, above FROM under`,
+    `SELECT id, session_id AS sessionId FROM turns
+      WHERE id IN (${turns}) AND ended_at IS NOT NULL AND ended_at - started_at > ?`,
     ...params,
+    maxGap,
   );
+  const own: Marks =
+    longRows.length === 0
+      ? new Map()
+      : collect(
+          all(
+            db,
+            `SELECT turn_id AS key, started_at AS a, ended_at AS b
+               FROM tool_calls WHERE turn_id IN (SELECT value FROM json_each(?))`,
+            JSON.stringify(longRows.map((r) => r.id)),
+          ),
+        );
 
   const under: Marks = new Map();
-  if (underRows.length > 0) {
-    const aboveBySub = new Map<string, string[]>();
-    for (const row of underRows) {
-      let list = aboveBySub.get(row.sessionId);
-      if (!list) aboveBySub.set(row.sessionId, (list = []));
-      list.push(row.above);
-    }
-    const pushMark = (above: string, a: Ms | null, b: Ms | null) => {
-      let list = under.get(above);
-      if (!list) under.set(above, (list = []));
-      if (a !== null) list.push(a);
-      if (b !== null) list.push(b);
-    };
-    const subTurns = all<{ id: string; sessionId: string; a: Ms | null; b: Ms | null }>(
+  if (longRows.length > 0) {
+    // Only walk subagents/system sessions descending from sessions that have at least one long turn.
+    const longSessionIds = [...new Set(longRows.map((r) => r.sessionId))];
+    const underRows = all<{ sessionId: string; above: string }>(
       db,
-      `SELECT id, session_id AS sessionId, started_at AS a, ended_at AS b
-         FROM turns WHERE session_id IN (SELECT value FROM json_each(?))`,
-      JSON.stringify([...aboveBySub.keys()]),
+      `WITH RECURSIVE target(id) AS (
+         SELECT value FROM json_each(?)
+       ),
+       under(session_id, above) AS (
+         SELECT s.id, s.parent_id FROM sessions s
+          WHERE s.kind <> 'main' AND s.parent_id IN (SELECT id FROM target)
+         UNION
+         SELECT s.id, u.above FROM sessions s JOIN under u ON s.parent_id = u.session_id
+          WHERE s.kind <> 'main'
+       )
+       SELECT session_id AS sessionId, above FROM under`,
+      JSON.stringify(longSessionIds),
     );
-    const subTurnSession = new Map<string, string>();
-    for (const t of subTurns) {
-      subTurnSession.set(t.id, t.sessionId);
-      for (const above of aboveBySub.get(t.sessionId) ?? []) pushMark(above, t.a, t.b);
-    }
-    if (subTurns.length > 0) {
-      for (const c of all<{ turnId: string; a: Ms | null; b: Ms | null }>(
-        db,
-        `SELECT turn_id AS turnId, started_at AS a, ended_at AS b
-           FROM tool_calls WHERE turn_id IN (SELECT value FROM json_each(?))`,
-        JSON.stringify(subTurns.map((t) => t.id)),
-      )) {
-        const sid = subTurnSession.get(c.turnId);
-        if (!sid) continue;
-        for (const above of aboveBySub.get(sid) ?? []) pushMark(above, c.a, c.b);
+    if (underRows.length > 0) {
+      const aboveBySub = new Map<string, string[]>();
+      for (const row of underRows) {
+        let list = aboveBySub.get(row.sessionId);
+        if (!list) aboveBySub.set(row.sessionId, (list = []));
+        list.push(row.above);
       }
+      const pushMark = (above: string, a: Ms | null, b: Ms | null) => {
+        let list = under.get(above);
+        if (!list) under.set(above, (list = []));
+        if (a !== null) list.push(a);
+        if (b !== null) list.push(b);
+      };
+      const subTurns = all<{ id: string; sessionId: string; a: Ms | null; b: Ms | null }>(
+        db,
+        `SELECT id, session_id AS sessionId, started_at AS a, ended_at AS b
+           FROM turns WHERE session_id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify([...aboveBySub.keys()]),
+      );
+      const subTurnSession = new Map<string, string>();
+      for (const t of subTurns) {
+        subTurnSession.set(t.id, t.sessionId);
+        for (const above of aboveBySub.get(t.sessionId) ?? []) pushMark(above, t.a, t.b);
+      }
+      if (subTurns.length > 0) {
+        for (const c of all<{ turnId: string; a: Ms | null; b: Ms | null }>(
+          db,
+          `SELECT turn_id AS turnId, started_at AS a, ended_at AS b
+             FROM tool_calls WHERE turn_id IN (SELECT value FROM json_each(?))`,
+          JSON.stringify(subTurns.map((t) => t.id)),
+        )) {
+          const sid = subTurnSession.get(c.turnId);
+          if (!sid) continue;
+          for (const above of aboveBySub.get(sid) ?? []) pushMark(above, c.a, c.b);
+        }
+      }
+      for (const list of under.values()) list.sort((a, b) => a - b);
     }
   }
-  return (turn) =>
-    activeStretches(
-      turn.startedAt,
-      turn.endedAt,
-      [...(own.get(turn.id) ?? []), ...(under.get(turn.sessionId) ?? [])],
-      maxGap,
-    );
+  return (turn) => {
+    if (turn.endedAt <= turn.startedAt) return [];
+    if (turn.endedAt - turn.startedAt <= maxGap) return [[turn.startedAt, turn.endedAt]];
+    const ownMarks = own.get(turn.id);
+    const underAll = under.get(turn.sessionId);
+    const underMarks = underAll ? sliceStrictlyBetween(underAll, turn.startedAt, turn.endedAt) : undefined;
+    const marks = ownMarks && underMarks ? [...ownMarks, ...underMarks] : (ownMarks ?? underMarks ?? []);
+    return activeStretches(turn.startedAt, turn.endedAt, marks, maxGap);
+  };
 }
 
 /** Agent time of each session given: its own turns, with idle stretches cut as above. */

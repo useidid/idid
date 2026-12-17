@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
 import type { ReactNode } from 'react';
+import { extractBulletBadge } from './report-visual-utils.ts';
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
@@ -118,7 +119,15 @@ function isBlockStart(line: string, nextLine: string | undefined): boolean {
   return false;
 }
 
-export function MarkdownView({ text, compact = false }: { text: string; compact?: boolean }) {
+export function MarkdownView({
+  text,
+  compact = false,
+  enhanceReportBadges = false,
+}: {
+  text: string;
+  compact?: boolean;
+  enhanceReportBadges?: boolean;
+}) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let k = 0;
@@ -270,16 +279,57 @@ export function MarkdownView({ text, compact = false }: { text: string; compact?
           break;
         }
       }
-      blocks.push(
-        <ul key={k++}>
-          {items.map((item, idx) => (
-            <li key={idx}>
-              <span className="md-bullet" />
-              <span>{renderInline(item)}</span>
-            </li>
-          ))}
-        </ul>,
+      const parsedItems = enhanceReportBadges
+        ? items.map((item) => ({ item, badge: extractBulletBadge(item) }))
+        : null;
+      const allTakeaways = Boolean(
+        parsedItems && parsedItems.length > 0 && parsedItems.every((p) => p.badge && (p.badge.tone === 'keep' || p.badge.tone === 'cut')),
       );
+      if (parsedItems && allTakeaways) {
+        blocks.push(
+          <ul key={k++} className="report-takeaway-list">
+            {parsedItems.map(({ badge }, idx) => (
+              <li key={idx} className="report-takeaway-item">
+                <span className={`report-tag ${badge!.tone === 'keep' ? 'report-tag-keep' : 'report-tag-cut'}`}>
+                  {badge!.label}
+                </span>
+                <span>{renderInline(badge!.rest)}</span>
+              </li>
+            ))}
+          </ul>,
+        );
+      } else {
+        blocks.push(
+          <ul key={k++}>
+            {items.map((item, idx) => {
+              const badge = parsedItems?.[idx]?.badge ?? null;
+              if (badge) {
+                const toneCls =
+                  badge.tone === 'keep'
+                    ? 'report-tag report-tag-keep'
+                    : badge.tone === 'cut'
+                      ? 'report-tag report-tag-cut'
+                      : 'report-tag';
+                return (
+                  <li key={idx}>
+                    <span className="md-bullet" />
+                    <span>
+                      <span className={toneCls}>{badge.label}</span>
+                      {renderInline(badge.rest)}
+                    </span>
+                  </li>
+                );
+              }
+              return (
+                <li key={idx}>
+                  <span className="md-bullet" />
+                  <span>{renderInline(item)}</span>
+                </li>
+              );
+            })}
+          </ul>,
+        );
+      }
       continue;
     }
 

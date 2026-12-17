@@ -1334,10 +1334,20 @@ export async function staticDemoRequest<T>(
   if (pathname === '/api/overview') return handleOverview(ds, qs, lang) as T;
   if (pathname === '/api/annual-summary') {
     const requestedYear = qs.get('year') ? Number(qs.get('year')) : new Date().getFullYear();
+    const includeOverview = qs.get('includeOverview') === '1' || qs.get('includeOverview') === 'true';
+    const attachOverview = <R extends { from: number; to: number; groupBy: 'topic' | 'repo' }>(res: R) => {
+      if (!includeOverview) return res;
+      const ovQs = new URLSearchParams(qs);
+      ovQs.set('from', String(res.from));
+      ovQs.set('to', String(res.to));
+      ovQs.set('groupBy', qs.get('groupBy') === 'repo' ? 'repo' : res.groupBy);
+      ovQs.set('compact', '1');
+      return { ...res, overview: handleOverview(ds, ovQs, lang) };
+    };
     const base = ds.annualSummary;
-    if (base && requestedYear === base.year) return base as T;
+    if (base && requestedYear === base.year) return attachOverview(base) as T;
     const y = Number.isInteger(requestedYear) ? requestedYear : new Date().getFullYear();
-    return {
+    return attachOverview({
       year: y,
       from: new Date(y, 0, 1).getTime(),
       to: new Date(y + 1, 0, 1).getTime(),
@@ -1366,7 +1376,7 @@ export async function staticDemoRequest<T>(
       },
       topGroups: [],
       agentBreakdown: [],
-    } as T;
+    }) as T;
   }
   if (pathname === '/api/stats/heatmap') return handleHeatmap(ds, qs) as T;
   if (pathname === '/api/today-pulse') return handleTodayPulse(ds, qs) as T;
@@ -1423,7 +1433,7 @@ export async function staticDemoRequest<T>(
 
   if (pathname === '/api/update/status') {
     return {
-      currentVersion: ds.sources.version ?? '0.2.6',
+      currentVersion: ds.sources.version ?? '0.2.7',
       latestVersion: null,
       hasUpdate: false,
       releaseUrl: null,

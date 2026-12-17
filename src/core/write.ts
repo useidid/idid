@@ -791,29 +791,59 @@ export function listTopicsCatalog(
     base.map((t) => t.id),
   );
 
-  const sessionStmt = db.prepare(
-    `SELECT s.id, s.title, o.last_active_at AS lastActiveAt,
-            (SELECT a.value FROM annotations a
-              WHERE a.session_id = s.id AND a.kind = 'summary' AND a.start_turn_id IS NULL AND a.end_turn_id IS NULL
-              ORDER BY a.source = 'user' DESC, a.created_at DESC, a.rowid DESC LIMIT 1) AS rawSummary,
-            SUBSTR(o.first_input, 1, 90) AS firstInput
-       FROM topic_links l
-       JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
-       JOIN session_overview o ON o.session_id = s.id
-      WHERE l.topic_id = ?
-      GROUP BY s.id
-      ORDER BY o.last_active_at DESC
-      LIMIT ?`,
-  );
+  type CatalogSessionRow = {
+    topicId: string;
+    id: string;
+    title: string | null;
+    lastActiveAt: Ms;
+    rawSummary: string | null;
+    firstInput: string | null;
+  };
+  const rowsByTopic = new Map<string, CatalogSessionRow[]>();
+  if (base.length > 0 && recentLimit > 0) {
+    const allRows = all<CatalogSessionRow>(
+      db,
+      `WITH topic_sessions AS (
+         SELECT DISTINCT l.topic_id AS topicId, s.id AS sessionId, s.title
+           FROM topic_links l
+           JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
+          WHERE l.topic_id IN (SELECT value FROM json_each(?))
+       ),
+       linked_ids AS (
+         SELECT DISTINCT sessionId FROM topic_sessions
+       ),
+       session_last AS (
+         SELECT t.session_id AS sessionId, MAX(COALESCE(t.ended_at, t.started_at)) AS lastActiveAt
+           FROM linked_ids li
+          CROSS JOIN turns t ON t.session_id = li.sessionId
+          GROUP BY t.session_id
+       ),
+       ranked AS (
+         SELECT ts.topicId, ts.sessionId, ts.title, sl.lastActiveAt,
+                ROW_NUMBER() OVER (PARTITION BY ts.topicId ORDER BY sl.lastActiveAt DESC, ts.sessionId) AS rn
+           FROM topic_sessions ts
+           JOIN session_last sl ON sl.sessionId = ts.sessionId
+       )
+       SELECT r.topicId, r.sessionId AS id, r.title, r.lastActiveAt,
+              (SELECT a.value FROM annotations a
+                WHERE a.session_id = r.sessionId AND a.kind = 'summary' AND a.start_turn_id IS NULL AND a.end_turn_id IS NULL
+                ORDER BY a.source = 'user' DESC, a.created_at DESC, a.rowid DESC LIMIT 1) AS rawSummary,
+              SUBSTR((SELECT input_text FROM turns WHERE session_id = r.sessionId AND initiator = 'human' ORDER BY idx ASC LIMIT 1), 1, 90) AS firstInput
+         FROM ranked r
+        WHERE r.rn <= ?
+        ORDER BY r.topicId, r.rn`,
+      JSON.stringify(base.map((t) => t.id)),
+      recentLimit,
+    );
+    for (const row of allRows) {
+      let list = rowsByTopic.get(row.topicId);
+      if (!list) rowsByTopic.set(row.topicId, (list = []));
+      list.push(row);
+    }
+  }
 
   return base.map((t) => {
-    const rows = sessionStmt.all(t.id, recentLimit) as {
-      id: string;
-      title: string | null;
-      lastActiveAt: Ms;
-      rawSummary: string | null;
-      firstInput: string | null;
-    }[];
+    const rows = rowsByTopic.get(t.id) ?? [];
     const prog = progressMap.get(t.id);
     return {
       ...t,
@@ -1533,4 +1563,56 @@ export function clearHostAgent(
   }
 
   return { ...dbDone, removedMirror };
+}
+
+export interface CompactDatabaseResult {
+  clearedTurns: number;
+  clearedTextBytes: number;
+}
+
+function isSqliteBusy(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { errcode?: unknown; errstr?: unknown; code?: unknown; message?: unknown };
+  const primary = typeof e.errcode === 'number' ? e.errcode & 0xff : null;
+  if (primary === 5 || primary === 6) return true;
+  const text = `${String(e.errstr ?? '')} ${String(e.code ?? '')} ${String(e.message ?? '')}`;
+  return /SQLITE_BUSY|SQLITE_LOCKED|database (is |schema is )?locked|database table is locked/i.test(text);
+}
+
+/**
+ * Clears stored `input_text` on Codex `kind = 'system'` (guardian review) turns
+ * while preserving turn rows, conclusions, tool calls, and token counts, then
+ * checkpoints WAL and runs VACUUM to reclaim disk space. Manual CLI command only.
+ */
+export function compactDatabase(db: DatabaseSync): CompactDatabaseResult {
+  try {
+    const stats = get<{ count: number; bytes: number }>(
+      db,
+      `SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(input_text AS BLOB))), 0) AS bytes
+         FROM turns
+        WHERE input_text IS NOT NULL
+          AND session_id IN (SELECT id FROM sessions WHERE agent = 'codex' AND kind = 'system')`,
+    );
+    const clearedTurns = Number(stats?.count ?? 0);
+    const clearedTextBytes = Number(stats?.bytes ?? 0);
+    if (clearedTurns > 0) {
+      transaction(db, () => {
+        db.exec(
+          `UPDATE turns
+              SET input_text = NULL
+            WHERE input_text IS NOT NULL
+              AND session_id IN (SELECT id FROM sessions WHERE agent = 'codex' AND kind = 'system')`,
+        );
+      });
+    }
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    db.exec('VACUUM;');
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    return { clearedTurns, clearedTextBytes };
+  } catch (err) {
+    if (isSqliteBusy(err)) {
+      throw new InputError('database is busy — stop any running idid server or sync and retry `idid compact`');
+    }
+    throw err;
+  }
 }

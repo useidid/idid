@@ -62,3 +62,31 @@ test('hours are those of the zone even when it is half an hour off', () => {
     ['2026-01-15', 11, 15],
   ]);
 });
+
+test('utcOffset cache stays exact across DST transitions, 30/45-min zones, and throws on invalid zones', () => {
+  // Warm and query repeatedly across America/New_York spring-forward (2026-03-08 07:00 UTC)
+  // and fall-back (2026-11-01 06:00 UTC) boundaries.
+  for (let pass = 0; pass < 2; pass += 1) {
+    assert.equal(utcOffset(utc('2026-03-08T06:45:00Z'), 'America/New_York'), -5 * HOUR);
+    assert.equal(utcOffset(utc('2026-03-08T06:59:59Z'), 'America/New_York'), -5 * HOUR);
+    assert.equal(utcOffset(utc('2026-03-08T07:00:00Z'), 'America/New_York'), -4 * HOUR);
+    assert.equal(utcOffset(utc('2026-03-08T07:14:59Z'), 'America/New_York'), -4 * HOUR);
+
+    assert.equal(utcOffset(utc('2026-11-01T05:45:00Z'), 'America/New_York'), -4 * HOUR);
+    assert.equal(utcOffset(utc('2026-11-01T05:59:59Z'), 'America/New_York'), -4 * HOUR);
+    assert.equal(utcOffset(utc('2026-11-01T06:00:00Z'), 'America/New_York'), -5 * HOUR);
+    assert.equal(utcOffset(utc('2026-11-01T06:14:59Z'), 'America/New_York'), -5 * HOUR);
+
+    // 45-minute and 30-minute DST zones stay aligned with 15-minute buckets.
+    assert.equal(utcOffset(utc('2026-01-15T12:00:00Z'), 'Asia/Kathmandu'), 5.75 * HOUR);
+    // Lord Howe fall-back: 2026-04-05 02:00 LHDT (+11) -> 01:30 LHST (+10.5) at 2026-04-04T15:00:00Z
+    assert.equal(utcOffset(utc('2026-04-04T14:59:59Z'), 'Australia/Lord_Howe'), 11 * HOUR);
+    assert.equal(utcOffset(utc('2026-04-04T15:00:00Z'), 'Australia/Lord_Howe'), 10.5 * HOUR);
+    // Lord Howe spring-forward: 2026-10-04 02:00 LHST (+10.5) -> 02:30 LHDT (+11) at 2026-10-03T15:30:00Z
+    assert.equal(utcOffset(utc('2026-10-03T15:29:59Z'), 'Australia/Lord_Howe'), 10.5 * HOUR);
+    assert.equal(utcOffset(utc('2026-10-03T15:30:00Z'), 'Australia/Lord_Howe'), 11 * HOUR);
+  }
+
+  assert.throws(() => utcOffset(utc('2026-01-15T12:00:00Z'), 'Invalid/Zone'), InputError);
+  assert.throws(() => utcOffset(utc('2026-01-15T12:00:00Z'), 'Invalid/Zone'), /unknown time zone/);
+});

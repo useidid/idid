@@ -2,7 +2,10 @@ import { InputError } from './errors.ts';
 import type { Ms } from './types.ts';
 
 const HOUR = 3_600_000;
+const OFFSET_BUCKET_MS = 15 * 60_000;
+const MAX_OFFSET_CACHE_PER_TZ = 16_384;
 const formats = new Map<string, Intl.DateTimeFormat>();
+const offsetCaches = new Map<string, Map<number, number>>();
 
 function formatFor(timezone: string): Intl.DateTimeFormat {
   let format = formats.get(timezone);
@@ -28,7 +31,14 @@ function formatFor(timezone: string): Intl.DateTimeFormat {
 
 /** How far the wall clock in `timezone` is ahead of UTC at the given instant. */
 export function utcOffset(at: Ms, timezone: string): number {
+  // Always validate timezone first so invalid zones throw InputError consistently.
   const format = formatFor(timezone);
+  const bucket = Math.floor(at / OFFSET_BUCKET_MS);
+  let tzCache = offsetCaches.get(timezone);
+  if (tzCache) {
+    const cached = tzCache.get(bucket);
+    if (cached !== undefined) return cached;
+  }
   const part: Record<string, number> = {};
   for (const { type, value } of format.formatToParts(at)) part[type] = Number(value);
   const wallClock = Date.UTC(
@@ -39,7 +49,15 @@ export function utcOffset(at: Ms, timezone: string): number {
     part.minute!,
     part.second!,
   );
-  return wallClock - Math.floor(at / 1000) * 1000;
+  const offset = wallClock - Math.floor(at / 1000) * 1000;
+  if (!tzCache) {
+    tzCache = new Map<number, number>();
+    offsetCaches.set(timezone, tzCache);
+  } else if (tzCache.size >= MAX_OFFSET_CACHE_PER_TZ) {
+    tzCache.clear();
+  }
+  tzCache.set(bucket, offset);
+  return offset;
 }
 
 /** 'YYYY-MM-DDTHH:mm:ss+08:00' as the wall clock in `timezone` shows it. */

@@ -211,7 +211,7 @@ const WANTED: Record<Agent, string[]> = {
  */
 export function rsyncArgs(agent: Agent, source: string, mirror: string): string[] {
   return [
-    '-rt',
+    '-rtz',
     '--delete',
     '-e',
     SSH,

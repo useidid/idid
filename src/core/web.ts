@@ -404,43 +404,50 @@ export function dashboardOverview(
           humanInputs: t.humanInputs,
         });
       } else if (pendingUnlinkedIds.length > 0 && adhocUnlinkedIds.length > 0) {
-        const pendingStats = stats(db, {
+        // Compute stats() only for the smaller half and subtract from the total unlinked bucket `t`.
+        const pendingIsSmaller = pendingUnlinkedIds.length <= adhocUnlinkedIds.length;
+        const smallerStats = stats(db, {
           from: opts.from,
           to: opts.to,
           timezone: opts.timezone,
           presenceGapMinutes: opts.presenceGapMinutes,
           agent: opts.agent,
           host: opts.host,
-          sessionIds: pendingUnlinkedIds,
+          sessionIds: pendingIsSmaller ? pendingUnlinkedIds : adhocUnlinkedIds,
         });
-        const adhocStats = stats(db, {
-          from: opts.from,
-          to: opts.to,
-          timezone: opts.timezone,
-          presenceGapMinutes: opts.presenceGapMinutes,
-          agent: opts.agent,
-          host: opts.host,
-          sessionIds: adhocUnlinkedIds,
-        });
+        const smaller = {
+          focusTimeMs: smallerStats.focus.timeMs,
+          agentTimeMs: smallerStats.agent.timeMs,
+          turns: smallerStats.turns,
+          humanInputs: smallerStats.humanInputs,
+        };
+        const larger = {
+          focusTimeMs: Math.max(0, t.focusTimeMs - smaller.focusTimeMs),
+          agentTimeMs: Math.max(0, t.agentTimeMs - smaller.agentTimeMs),
+          turns: Math.max(0, t.turns - smaller.turns),
+          humanInputs: Math.max(0, t.humanInputs - smaller.humanInputs),
+        };
+        const pendingVals = pendingIsSmaller ? smaller : larger;
+        const adhocVals = pendingIsSmaller ? larger : smaller;
         groups.push({
           id: null,
           name: '待归类',
-          focusTimeMs: pendingStats.focus.timeMs,
-          focusShare: pctOfTotalFocus(pendingStats.focus.timeMs),
-          agentTimeMs: pendingStats.agent.timeMs,
+          focusTimeMs: pendingVals.focusTimeMs,
+          focusShare: pctOfTotalFocus(pendingVals.focusTimeMs),
+          agentTimeMs: pendingVals.agentTimeMs,
           sessions: pendingUnlinkedIds.length,
-          turns: pendingStats.turns,
-          humanInputs: pendingStats.humanInputs,
+          turns: pendingVals.turns,
+          humanInputs: pendingVals.humanInputs,
         });
         groups.push({
           id: ADHOC_GROUP_ID,
           name: '临时对话',
-          focusTimeMs: adhocStats.focus.timeMs,
-          focusShare: pctOfTotalFocus(adhocStats.focus.timeMs),
-          agentTimeMs: adhocStats.agent.timeMs,
+          focusTimeMs: adhocVals.focusTimeMs,
+          focusShare: pctOfTotalFocus(adhocVals.focusTimeMs),
+          agentTimeMs: adhocVals.agentTimeMs,
           sessions: adhocUnlinkedIds.length,
-          turns: adhocStats.turns,
-          humanInputs: adhocStats.humanInputs,
+          turns: adhocVals.turns,
+          humanInputs: adhocVals.humanInputs,
         });
       }
     }
@@ -1651,7 +1658,7 @@ export function topicDetail(
           );
   }
 
-  const tree = topicTree(db, { scope: scopeFilter, scopeConfig: opts.scopeConfig });
+  const tree = topicTree(db, { scope: scopeFilter, scopeConfig: opts.scopeConfig, includeAgentTime: false });
   const flatMap = new Map(tree.flat.map((t) => [t.id, t]));
   const directChildren = all<Topic>(
     db,
@@ -1665,7 +1672,7 @@ export function topicDetail(
       name: c.name,
       status: c.status,
       totalSessions: agg?.totalSessions ?? 0,
-      totalAgentTimeMs: agg?.totalAgentTimeMs ?? 0,
+      totalAgentTimeMs: 0,
       lastActiveAt: agg?.lastActiveAt ?? null,
     };
   });
@@ -1695,27 +1702,59 @@ export function topicDetail(
     endTurnId: string | null;
   }>(
     db,
-    `SELECT s.id, s.title, s.agent, s.host, COALESCE(s.repo_url, s.cwd) AS project, s.git_branch AS gitBranch,
-            o.started_at AS startedAt, o.last_active_at AS lastActiveAt,
-            o.turn_count AS ownTurns, o.human_turn_count AS humanTurns,
-            o.first_input AS firstInput, o.last_conclusion AS lastConclusion, o.last_status AS lastStatus,
-            l.topic_id AS viaTopicId, tp.name AS viaTopicName,
-            l.source AS linkSource, l.reason AS linkReason,
-            l.start_turn_id AS startTurnId, l.end_turn_id AS endTurnId
-       FROM topic_links l
-       JOIN topics tp ON tp.id = l.topic_id
-       JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
-       JOIN session_overview o ON o.session_id = s.id
-      WHERE l.topic_id IN (SELECT value FROM json_each(?))
-      ORDER BY o.last_active_at DESC, s.id`,
+    `WITH sub_links AS (
+       SELECT l.topic_id AS viaTopicId, tp.name AS viaTopicName,
+              l.source AS linkSource, l.reason AS linkReason,
+              l.start_turn_id AS startTurnId, l.end_turn_id AS endTurnId,
+              s.id, s.title, s.agent, s.host, COALESCE(s.repo_url, s.cwd) AS project, s.git_branch AS gitBranch
+         FROM topic_links l
+         JOIN topics tp ON tp.id = l.topic_id
+         JOIN sessions s ON s.id = l.session_id AND s.kind = 'main' AND s.ignored = 0
+        WHERE l.topic_id IN (SELECT value FROM json_each(?))
+     ),
+     sub_sessions AS (
+       SELECT DISTINCT id FROM sub_links
+     ),
+     session_agg AS (
+       SELECT t.session_id AS sessionId,
+              MIN(t.started_at) AS startedAt,
+              MAX(COALESCE(t.ended_at, t.started_at)) AS lastActiveAt,
+              COUNT(*) AS ownTurns,
+              SUM(t.initiator = 'human') AS humanTurns,
+              MAX(t.idx) AS lastIdx
+         FROM sub_sessions ss
+        CROSS JOIN turns t ON t.session_id = ss.id
+        GROUP BY t.session_id
+     ),
+     session_meta AS (
+       SELECT agg.sessionId, agg.startedAt, agg.lastActiveAt, agg.ownTurns, agg.humanTurns,
+              (SELECT input_text FROM turns
+                WHERE session_id = agg.sessionId AND initiator = 'human' ORDER BY idx ASC LIMIT 1) AS firstInput,
+              last.conclusion_text AS lastConclusion,
+              last.status AS lastStatus
+         FROM session_agg agg
+         JOIN turns last ON last.session_id = agg.sessionId AND last.idx = agg.lastIdx
+     )
+     SELECT sl.id, sl.title, sl.agent, sl.host, sl.project, sl.gitBranch,
+            sm.startedAt, sm.lastActiveAt, sm.ownTurns, sm.humanTurns,
+            sm.firstInput, sm.lastConclusion, sm.lastStatus,
+            sl.viaTopicId, sl.viaTopicName, sl.linkSource, sl.linkReason,
+            sl.startTurnId, sl.endTurnId
+       FROM sub_links sl
+       JOIN session_meta sm ON sm.sessionId = sl.id
+      ORDER BY sm.lastActiveAt DESC, sl.id`,
     subJson,
   );
 
   // Deduplicate by session id, keeping the link closest to current topic or user link first.
   const dedupedRows: typeof sessionRows = [];
   const seenSessions = new Set<string>();
+  const sessionsByTopic = new Map<string, Set<string>>();
   for (const r of sessionRows) {
     if (allowedSet && !allowedSet.has(r.id)) continue;
+    let topicSet = sessionsByTopic.get(r.viaTopicId);
+    if (!topicSet) sessionsByTopic.set(r.viaTopicId, (topicSet = new Set()));
+    topicSet.add(r.id);
     if (seenSessions.has(r.id)) continue;
     seenSessions.add(r.id);
     dedupedRows.push(r);
@@ -1727,6 +1766,21 @@ export function topicDetail(
     sessionIds.length === 0
       ? new Map<string, number>()
       : agentTimeBySession(db, sessionIds, DEFAULT_MAX_IDLE_GAP_MINUTES * 60_000);
+
+  if (directChildren.length > 0 && agentTimes.size > 0) {
+    for (const child of directChildren) {
+      if (!flatMap.has(child.id)) continue;
+      const childSessions = new Set<string>();
+      for (const tid of topicWithSubtopics(db, child.id)) {
+        const set = sessionsByTopic.get(tid);
+        if (!set) continue;
+        for (const sid of set) childSessions.add(sid);
+      }
+      let sum = 0;
+      for (const sid of childSessions) sum += agentTimes.get(sid) ?? 0;
+      child.totalAgentTimeMs = sum;
+    }
+  }
 
   const notes = new Map<string, string>();
   if (sessionIds.length > 0) {
@@ -2557,6 +2611,7 @@ export function heatmapStats(
     host?: string;
     scope?: ScopeFilter;
     scopeConfig?: ScopeConfig;
+    includeOverview?: boolean;
     now?: Ms;
   },
 ): HeatmapResponse {
@@ -2761,6 +2816,7 @@ export interface AnnualSummaryResponse {
   persona: AnnualPersona;
   topGroups: DashboardGroup[];
   agentBreakdown: AgentBreakdownItem[];
+  overview?: DashboardOverview;
 }
 
 function ymdToDayIndex(ymd: string): number | null {
@@ -2878,6 +2934,7 @@ export function annualHighlights(
     groupBy?: 'topic' | 'repo';
     scope?: ScopeFilter;
     scopeConfig?: ScopeConfig;
+    includeOverview?: boolean;
     now?: Ms;
   },
 ): AnnualSummaryResponse {
@@ -3177,5 +3234,6 @@ export function annualHighlights(
     persona,
     topGroups,
     agentBreakdown: ov.agentBreakdown,
+    ...(opts.includeOverview ? { overview: ov } : {}),
   };
 }

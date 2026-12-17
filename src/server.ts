@@ -72,7 +72,7 @@ import { InputError } from './errors.ts';
 import { enforcePrivacy } from './privacy.ts';
 import { redact } from './redact.ts';
 import { all } from './schema.ts';
-import { createScopeResolver, parseScopeFilter, parseWorkScope } from './scope.ts';
+import { createScopeResolver, hasScopeConfigConfigured, parseScopeFilter, parseWorkScope } from './scope.ts';
 import { syncHosts } from './sync/run.ts';
 import { parseTime } from './time.ts';
 import type { Agent, Insight, InsightBasis, Ms, TopicStatus } from './types.ts';
@@ -657,8 +657,9 @@ export function createHttpServer(opts: HttpServerOptions): {
           throw new InputError(`groupBy must be topic or repo, got "${rawGroupBy}"`);
         }
         const scope = parseScopeFilter(qs.get('scope'));
+        const includeOverview = qs.get('includeOverview') === '1' || qs.get('includeOverview') === 'true';
         const scopeConfig = liveScopeConfig();
-        const cacheKey = `annual|${year ?? 'cur'}|${tz}|${gap}|${rawGroupBy}|${scope}`;
+        const cacheKey = `annual|${year ?? 'cur'}|${tz}|${gap}|${rawGroupBy}|${scope}|${includeOverview ? 1 : 0}`;
         const raw = getCachedForReq(cacheKey, () =>
           annualHighlights(reqDb, {
             year,
@@ -667,6 +668,7 @@ export function createHttpServer(opts: HttpServerOptions): {
             groupBy: rawGroupBy,
             scope,
             scopeConfig,
+            includeOverview,
           }),
         );
         sendRawJson(res, 200, raw);
@@ -757,18 +759,27 @@ export function createHttpServer(opts: HttpServerOptions): {
         const now = Date.now();
         const isAll = qs.get('all') === '1' || qs.get('all') === 'true';
         const staleOnly = qs.get('staleOnly') !== '0' && qs.get('staleOnly') !== 'false';
-        const to = parseInstant(qs.get('to'), tz) ?? now;
-        const from = isAll ? undefined : (parseInstant(qs.get('from'), tz) ?? to - 7 * DAY_MS);
+        const rawTo = parseInstant(qs.get('to'), tz);
+        const rawFrom = parseInstant(qs.get('from'), tz);
+        const to = rawTo ?? now;
+        const from = isAll ? undefined : (rawFrom ?? to - 7 * DAY_MS);
         const limit = parsePositiveInt(qs.get('limit'), 80, 300);
-        const data = unclassifiedSessions(reqDb, {
-          from,
-          to,
-          agent: nonEmpty(qs.get('agent')),
-          host: nonEmpty(qs.get('host')),
-          limit,
-          staleOnly,
-        });
-        sendJson(res, 200, data);
+        const agent = nonEmpty(qs.get('agent'));
+        const host = nonEmpty(qs.get('host'));
+        const toKey = rawTo ?? Math.floor(now / 15_000);
+        const fromKey = isAll ? 'all' : (rawFrom ?? `rel:${toKey}`);
+        const cacheKey = `unclassified|${fromKey}|${toKey}|${staleOnly ? 1 : 0}|${limit}|${agent ?? ''}|${host ?? ''}`;
+        const raw = getCachedForReq(cacheKey, () =>
+          unclassifiedSessions(reqDb, {
+            from,
+            to,
+            agent,
+            host,
+            limit,
+            staleOnly,
+          }),
+        );
+        sendRawJson(res, 200, raw);
         return;
       }
 
@@ -781,18 +792,23 @@ export function createHttpServer(opts: HttpServerOptions): {
         if (rawStatus !== undefined && !validTopicStatus(rawStatus)) {
           throw new InputError(`status must be active, done, stalled, or archived`);
         }
+        const from = parseInstant(qs.get('from'), tz);
+        const to = parseInstant(qs.get('to'), tz);
         const scope = parseScopeFilter(qs.get('scope'));
         const scopeConfig = liveScopeConfig();
         const lite = qs.get('lite') === '1' || qs.get('lite') === 'true';
-        const data = topicTree(reqDb, {
-          status: rawStatus as TopicStatus | undefined,
-          from: parseInstant(qs.get('from'), tz),
-          to: parseInstant(qs.get('to'), tz),
-          scope,
-          scopeConfig,
-          includeAgentTime: !lite,
-        });
-        sendJson(res, 200, data);
+        const cacheKey = `topics|${rawStatus ?? ''}|${from ?? ''}|${to ?? ''}|${scope}|${lite ? 1 : 0}|${JSON.stringify(scopeConfig)}`;
+        const raw = getCachedForReq(cacheKey, () =>
+          topicTree(reqDb, {
+            status: rawStatus as TopicStatus | undefined,
+            from,
+            to,
+            scope,
+            scopeConfig,
+            includeAgentTime: !lite,
+          }),
+        );
+        sendRawJson(res, 200, raw);
         return;
       }
 
@@ -916,7 +932,9 @@ export function createHttpServer(opts: HttpServerOptions): {
         if (method === 'GET') {
           const scope = parseScopeFilter(qs.get('scope'));
           const scopeConfig = liveScopeConfig();
-          sendJson(res, 200, topicDetail(reqDb, id, { scope, scopeConfig }));
+          const cacheKey = `topic|${id}|${scope}|${JSON.stringify(scopeConfig)}`;
+          const raw = getCachedForReq(cacheKey, () => topicDetail(reqDb, id, { scope, scopeConfig }));
+          sendRawJson(res, 200, raw);
           return;
         }
         if (method === 'PATCH') {
@@ -1177,43 +1195,49 @@ export function createHttpServer(opts: HttpServerOptions): {
           throw new InputError(`kind must be one of ${ALL_INSIGHT_KINDS.join(', ')}`);
         }
         const scope = parseScopeFilter(qs.get('scope'));
+        const from = parseInstant(qs.get('from'), tz);
+        const to = parseInstant(qs.get('to'), tz);
         const limit = qs.get('limit') ? parsePositiveInt(qs.get('limit'), 50, 200) : undefined;
-        const rawInsights = listInsights(reqDb, {
-          kind: rawKind as Insight['kind'] | undefined,
-          scope,
-          from: parseInstant(qs.get('from'), tz),
-          to: parseInstant(qs.get('to'), tz),
-          limit,
-        });
-        const spanSessionIds = [
-          ...new Set(rawInsights.flatMap((ins) => (ins.basis?.spans ?? []).map((sp) => sp.sessionId))),
-        ];
-        const titleBySession = new Map<string, string>();
-        if (spanSessionIds.length > 0) {
-          const rows = all<{ id: string; title: string | null; firstInput: string | null }>(
-            reqDb,
-            `SELECT s.id, s.title, SUBSTR(o.first_input, 1, 90) AS firstInput
-               FROM sessions s
-               LEFT JOIN session_overview o ON o.session_id = s.id
-              WHERE s.id IN (SELECT value FROM json_each(?))`,
-            JSON.stringify(spanSessionIds),
-          );
-          for (const r of rows) {
-            const label = (r.title?.trim() || r.firstInput?.trim() || '').replace(/\s+/g, ' ');
-            if (label) titleBySession.set(r.id, label);
+        const cacheKey = `insights|${rawKind ?? ''}|${scope}|${from ?? ''}|${to ?? ''}|${limit ?? ''}`;
+        const raw = getCachedForReq(cacheKey, () => {
+          const rawInsights = listInsights(reqDb, {
+            kind: rawKind as Insight['kind'] | undefined,
+            scope,
+            from,
+            to,
+            limit,
+          });
+          const spanSessionIds = [
+            ...new Set(rawInsights.flatMap((ins) => (ins.basis?.spans ?? []).map((sp) => sp.sessionId))),
+          ];
+          const titleBySession = new Map<string, string>();
+          if (spanSessionIds.length > 0) {
+            const rows = all<{ id: string; title: string | null; firstInput: string | null }>(
+              reqDb,
+              `SELECT s.id, s.title,
+                      SUBSTR((SELECT input_text FROM turns WHERE session_id = s.id AND initiator = 'human' ORDER BY idx ASC LIMIT 1), 1, 90) AS firstInput
+                 FROM sessions s
+                WHERE s.id IN (SELECT value FROM json_each(?))`,
+              JSON.stringify(spanSessionIds),
+            );
+            for (const r of rows) {
+              const label = (r.title?.trim() || r.firstInput?.trim() || '').replace(/\s+/g, ' ');
+              if (label) titleBySession.set(r.id, label);
+            }
           }
-        }
-        const insights = rawInsights.map((ins) => ({
-          ...ins,
-          basis: {
-            ...ins.basis,
-            spans: (ins.basis?.spans ?? []).map((sp) => ({
-              ...sp,
-              sessionTitle: titleBySession.get(sp.sessionId) ?? null,
-            })),
-          },
-        }));
-        sendJson(res, 200, { insights });
+          const insights = rawInsights.map((ins) => ({
+            ...ins,
+            basis: {
+              ...ins.basis,
+              spans: (ins.basis?.spans ?? []).map((sp) => ({
+                ...sp,
+                sessionTitle: titleBySession.get(sp.sessionId) ?? null,
+              })),
+            },
+          }));
+          return { insights };
+        });
+        sendRawJson(res, 200, raw);
         return;
       }
 
@@ -1402,7 +1426,6 @@ export function createHttpServer(opts: HttpServerOptions): {
           )
           .get() as { n: number } | undefined;
         const scopeConfig = liveScopeConfig();
-        const scopeResolver = createScopeResolver(reqDb, scopeConfig);
         sendJson(res, 200, {
           detected: jobs.detect(),
           config: resolvedRunnerConfig(config),
@@ -1413,7 +1436,7 @@ export function createHttpServer(opts: HttpServerOptions): {
           classifiedSessions: Number(classifiedRow?.n ?? 0),
           syncState,
           scope: scopeConfig,
-          hasScopeConfig: scopeResolver.hasScopeConfig,
+          hasScopeConfig: hasScopeConfigConfigured(reqDb, scopeConfig),
         });
         return;
       }

@@ -1,6 +1,6 @@
 [package]
 name = "idid-desktop"
-version = "0.2.6"
+version = "0.2.7"
 description = "Experimental Tauri 2 desktop wrapper for idid"
 edition = "2021"
 license = "MIT"

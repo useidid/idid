@@ -87,7 +87,26 @@ const stateDatabase = (root: string): string | null => {
 function applyThreadIndex(db: DatabaseSync, path: string, privacy: PrivacyRule[]): void {
   const state = new DatabaseSync(path, { readOnly: true });
   try {
-    const stored = db.prepare('SELECT cwd, repo_url FROM sessions WHERE id = ?');
+    const stored = db.prepare(
+      "SELECT title, cwd, repo_url, json_extract(extra, '$.archived') AS archived FROM sessions WHERE id = ?",
+    );
+    const pending: { title: string | null; archived: 0 | 1; id: string }[] = [];
+    for (const thread of state.prepare('SELECT * FROM threads').iterate()) {
+      const id = `${AGENT}:${thread.id}`;
+      const session = stored.get(id);
+      if (!session) continue;
+      const kept = privacyLevel(privacy, {
+        cwd: session.cwd as string | null,
+        repoUrl: session.repo_url as string | null,
+      });
+      const nextTitle = typeof thread.name === 'string' && thread.name && kept === null ? redact(thread.name) : null;
+      const nextArchived: 0 | 1 = thread.archived ? 1 : 0;
+      if (((session.title as string | null) ?? null) === nextTitle && Boolean(session.archived) === Boolean(nextArchived)) {
+        continue;
+      }
+      pending.push({ title: nextTitle, archived: nextArchived, id });
+    }
+    if (pending.length === 0) return;
     const update = db.prepare(
       `UPDATE sessions SET
          title = ?,
@@ -96,19 +115,8 @@ function applyThreadIndex(db: DatabaseSync, path: string, privacy: PrivacyRule[]
        WHERE id = ?`,
     );
     transaction(db, () => {
-      for (const thread of state.prepare('SELECT * FROM threads').iterate()) {
-        const id = `${AGENT}:${thread.id}`;
-        const session = stored.get(id);
-        if (!session) continue;
-        const kept = privacyLevel(privacy, {
-          cwd: session.cwd as string | null,
-          repoUrl: session.repo_url as string | null,
-        });
-        update.run(
-          typeof thread.name === 'string' && thread.name && kept === null ? redact(thread.name) : null,
-          thread.archived ? 1 : 0,
-          id,
-        );
+      for (const row of pending) {
+        update.run(row.title, row.archived, row.id);
       }
     });
   } finally {

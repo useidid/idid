@@ -483,6 +483,7 @@ async function main() {
     await page.addInitScript(() => {
       localStorage.setItem('idid_lang_v1', 'zh');
       localStorage.removeItem('idid.insights.readIds');
+      localStorage.removeItem('idid_report_view_mode_v1');
     });
 
     // 1. TODAY PAGE: Top-3 + "其他" remainder, Organize modal with unclassified + updated breakdown & inline sync
@@ -643,12 +644,29 @@ async function main() {
     await assertZeroNativeSelects('Reports Page');
     const reportTabs = page.locator('[data-testid="reports-list"] [data-report-id]');
     assert.equal(await reportTabs.count(), 2, 'Expected 2 seeded reports in standalone Reports switcher');
-    // Switch to the weekly report (contains long Chinese evidence pill) and verify single-line anti-overflow
+    // Switch to the weekly report (contains long Chinese evidence pill) and verify Visual vs Plain mode + single-line anti-overflow
     await page.locator('[data-testid="reports-list"] [data-report-id]', { hasText: '周报' }).click();
-    await page.waitForTimeout(120);
+    await page.waitForSelector('[data-testid="report-view-toggle"]');
+    await page.waitForSelector('.report-kpi-grid');
+    await page.waitForSelector('.report-chart-card');
+    assert.ok(await page.locator('[data-testid="report-export-pdf"]').isVisible(), 'Reports toolbar should expose 导出 PDF button');
+    assert.equal(
+      await page.locator('[data-testid="report-view-toggle"] [data-view-mode="visual"]').getAttribute('aria-selected'),
+      'true',
+      'Reports page should default to visual view mode',
+    );
     const weeklyReportText = await page.locator('.page-reports').innerText();
     assert.ok(weeklyReportText.includes('本周工作复盘'), `Expected weekly report after clicking 周报, got: ${weeklyReportText}`);
-    await assertEvidencePillsSingleLine('Reports Page (Weekly)');
+    await assertEvidencePillsSingleLine('Reports Page (Weekly Visual)');
+    // Switch to Plain Text mode -> KPI & charts hide, prose and single-line evidence pills remain intact
+    await page.locator('[data-testid="report-view-toggle"] [data-view-mode="plain"]').click();
+    assert.equal(await page.locator('.report-kpi-grid').count(), 0, 'Plain text mode must hide .report-kpi-grid');
+    assert.equal(await page.locator('.report-chart-card').count(), 0, 'Plain text mode must hide .report-chart-card');
+    assert.ok((await page.locator('.page-reports').innerText()).includes('本周工作复盘'));
+    await assertEvidencePillsSingleLine('Reports Page (Weekly Plain)');
+    // Switch back to Visual mode
+    await page.locator('[data-testid="report-view-toggle"] [data-view-mode="visual"]').click();
+    await page.waitForSelector('.report-kpi-grid');
     // Switch to the daily report and verify content updates
     await page.locator('[data-testid="reports-list"] [data-report-id]', { hasText: '日报' }).click();
     await page.waitForTimeout(120);
@@ -926,6 +944,14 @@ async function main() {
     await assertNoHorizontalOverlap('[data-testid="job-dock-head-info"]', '[data-testid="job-dock-head-actions"]', 'JobDock expanded header');
     await assertNoHorizontalOverlap('[data-testid="job-dock-info"]', '[data-testid="job-dock-actions"]', 'JobDock expanded bottom bar');
 
+    if (process.env.E2E_JOBDOCK_SCREENSHOT) {
+      await page.screenshot({ path: process.env.E2E_JOBDOCK_SCREENSHOT });
+    }
+
+    // Collapse JobDock logs panel before interacting with page content behind it
+    await page.locator('[data-testid="job-dock-head-actions"] button[title="收起日志"]').click();
+    await page.waitForSelector('.job-dock-panel', { state: 'detached' });
+
     // Reopening RunConfirmModal after saving Antigravity CLI must start collapsed on runner-collapsed-row
     await page.locator('.insight-lens-tab', { hasText: '决策与取舍' }).click();
     await page.getByRole('button', { name: '生成洞察' }).click();
@@ -937,10 +963,6 @@ async function main() {
     await page.waitForSelector('[data-runner-id="claude"]');
     await page.keyboard.press('Escape');
     await page.waitForSelector('.modal-sheet', { state: 'detached' });
-
-    if (process.env.E2E_JOBDOCK_SCREENSHOT) {
-      await page.screenshot({ path: process.env.E2E_JOBDOCK_SCREENSHOT });
-    }
 
     // 6b. SETTINGS -> SOURCES: per-agent sync toggle + inline clear-index confirmation
     await page.getByRole('button', { name: '设置' }).click();

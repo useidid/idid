@@ -261,7 +261,20 @@ test('who started a turn follows the kind of thread and what triggered it', asyn
   assert.deepEqual([review.kind, review.parentThreadId], ['system', P]);
   assert.deepEqual(
     review.turns.map((turn) => [turn.initiator, turn.inputText, turn.conclusionText]),
-    [['system', 'review this command', 'allow']],
+    [['system', null, 'allow']],
+  );
+
+  // What the model was given still stands in for input nobody typed on non-system threads; injected context is skipped.
+  const givenOnly = await parse([
+    meta(S, {}),
+    started('m1', 10),
+    response(10, 'message', { role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n  <cwd>/work/demo</cwd>\n</environment_context>' }] }),
+    response(10, 'message', { role: 'user', content: [{ type: 'input_text', text: 'run the check' }] }),
+    completed('m1', 11, 'ok'),
+  ]);
+  assert.deepEqual(
+    givenOnly.turns.map((turn) => [turn.initiator, turn.inputText, turn.conclusionText]),
+    [['system', 'run the check', 'ok']],
   );
 
   const old = await parse([meta(S, { thread_source: undefined, source: { subagent: { thread_spawn: { parent_thread_id: P } } } })]);
@@ -494,4 +507,108 @@ test('a privacy rule on a repository keeps a thread out, or keeps only its numbe
     ],
   );
   assert.deepEqual(history(numbers, C), ['p1 of 1111', 'c1 of 3333']);
+});
+
+test('syncCodex skips writing to the database when state_5.sqlite names and archived flags are unchanged', async (t) => {
+  const root = codexRoot(t);
+  const dbDir = mkdtempSync(join(tmpdir(), 'idid-codex-noop-'));
+  const dbPath = join(dbDir, 'idid.db');
+  const statePath = join(root, 'state_5.sqlite');
+  const state = new DatabaseSync(statePath);
+  const db = openDatabase(dbPath);
+  const observer = new DatabaseSync(dbPath, { readOnly: true });
+  t.after(() => {
+    try {
+      observer.close();
+    } catch {
+      // ignore
+    }
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    try {
+      state.close();
+    } catch {
+      // ignore
+    }
+    rmSync(dbDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  write(root, '10-00-00', P, rollout([meta(P), ...wholeTurn('p1', 10)]));
+  write(root, '11-00-00', F, rollout([meta(F), ...wholeTurn('f1', 20)]));
+  state.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT, name TEXT, archived INTEGER);
+    INSERT INTO threads VALUES
+      ('${P}', 'ask p1', 'ask p1', 'Alpha', 0),
+      ('${F}', 'ask f1', 'ask f1', 'Beta', 1)`);
+
+  await syncCodex(db, { host: 'local', root, privacy: [] });
+
+  const totalChanges = () => Number((db.prepare('SELECT total_changes() AS n').get() as { n: number }).n);
+  const dataVersion = () => Number((observer.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
+
+  const changesBefore = totalChanges();
+  const versionBefore = dataVersion();
+
+  const second = await syncCodex(db, { host: 'local', root, privacy: [] });
+  assert.equal(second.unchanged, 2);
+  assert.equal(totalChanges(), changesBefore);
+  assert.equal(dataVersion(), versionBefore);
+
+  state.exec(`UPDATE threads SET name = 'Alpha renamed', archived = 1 WHERE id = '${P}'`);
+  const third = await syncCodex(db, { host: 'local', root, privacy: [] });
+  assert.equal(third.unchanged, 2);
+  assert.equal(totalChanges(), changesBefore + 1);
+  assert.notEqual(dataVersion(), versionBefore);
+  assert.deepEqual(
+    rows(db, `SELECT title, json_extract(extra, '$.archived') AS archived FROM sessions WHERE id = 'codex:${P}'`),
+    [{ title: 'Alpha renamed', archived: 1 }],
+  );
+});
+
+test('syncCodex drops input_text for guardian system reviews while keeping tokens and main input_text', async (t) => {
+  const root = codexRoot(t);
+  write(root, '10-00-00', P, rollout([meta(P), ...wholeTurn('p1', 10)]));
+  write(
+    root,
+    '10-01-00',
+    S,
+    rollout([
+      meta(S, { thread_source: 'guardian_review', parent_thread_id: P }),
+      started('g1', 15),
+      response(15, 'message', { role: 'user', content: [{ type: 'input_text', text: 'huge review prompt 1' }] }),
+      usage('g1', 16, 200, 50, 10, 40),
+      completed('g1', 17, 'allow'),
+    ]),
+  );
+  write(
+    root,
+    '10-02-00',
+    F,
+    rollout([
+      meta(F, { thread_source: undefined, parent_thread_id: P, source: { subagent: { other: 'guardian' } } }),
+      started('g2', 20),
+      typed('g2', 20, 'huge review prompt 2'),
+      usage('g2', 21, 300, 100, 0, 50),
+      completed('g2', 22, 'deny'),
+    ]),
+  );
+
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  const report = await syncCodex(db, { host: 'local', root, privacy: [] });
+  assert.deepEqual(report.failures, []);
+  assert.deepEqual(
+    rows(
+      db,
+      `SELECT s.id, s.kind, t.initiator, t.input_text, t.conclusion_text, t.input_tokens, t.output_tokens
+         FROM turns t JOIN sessions s ON s.id = t.session_id ORDER BY s.id`,
+    ),
+    [
+      { id: `codex:${P}`, kind: 'main', initiator: 'human', input_text: 'ask p1', conclusion_text: 'answer p1', input_tokens: 30, output_tokens: 20 },
+      { id: `codex:${F}`, kind: 'system', initiator: 'system', input_text: null, conclusion_text: 'deny', input_tokens: 200, output_tokens: 50 },
+      { id: `codex:${S}`, kind: 'system', initiator: 'system', input_text: null, conclusion_text: 'allow', input_tokens: 140, output_tokens: 40 },
+    ],
+  );
 });

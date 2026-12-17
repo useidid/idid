@@ -1,12 +1,35 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, Copy } from 'lucide-react';
+import { ArrowUpRight, Copy, Printer } from 'lucide-react';
 import { api, formatLocalDate } from '../api.ts';
 import type { InsightItem, ReportPeriodPreset, ScopeFilter } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { MarkdownView, markdownToPlainText } from './MarkdownView.tsx';
+import { ReportVisualView } from './ReportVisualView.tsx';
+
+type ReportViewMode = 'visual' | 'plain';
+const REPORT_VIEW_MODE_KEY = 'idid_report_view_mode_v1';
+
+function loadReportViewMode(): ReportViewMode {
+  try {
+    const saved = localStorage.getItem(REPORT_VIEW_MODE_KEY);
+    if (saved === 'plain' || saved === 'visual') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'visual';
+}
+
+function saveReportViewMode(mode: ReportViewMode): void {
+  try {
+    localStorage.setItem(REPORT_VIEW_MODE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface ReportsPageProps {
   refreshKey: number;
+  gap?: number;
   workScope?: ScopeFilter;
   demoMode?: boolean;
   defaultPreset?: ReportPeriodPreset;
@@ -49,6 +72,7 @@ function classifyReportDisplayKind(
 
 export function ReportsPage({
   refreshKey,
+  gap = 10,
   workScope = 'all',
   demoMode = false,
   defaultPreset = 'this_week',
@@ -63,6 +87,7 @@ export function ReportsPage({
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState('');
   const [saving, setSaving] = useState(false);
+  const [viewMode, setViewMode] = useState<ReportViewMode>(() => loadReportViewMode());
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -138,9 +163,42 @@ export function ReportsPage({
     return startYmd === endYmd ? startYmd : `${startYmd} – ${endYmd}`;
   };
 
+  const isVisualActive = Boolean(activeReport && !editing && viewMode === 'visual');
+
+  const handleSetViewMode = (next: ReportViewMode) => {
+    setViewMode(next);
+    saveReportViewMode(next);
+  };
+
+  const renderEvidencePills = (report: InsightItem) => (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+      {report.basis.spans.map((sp, idx) => {
+        const fullTitle = sp.sessionTitle?.trim() || '';
+        const shortTitle = fullTitle
+          ? fullTitle.length > 24
+            ? `${fullTitle.slice(0, 24)}…`
+            : fullTitle
+          : sp.sessionId.split(':').slice(1).join(':').slice(0, 12) || sp.sessionId;
+        return (
+          <button
+            key={`${sp.sessionId}-${sp.startTurnId ?? idx}`}
+            type="button"
+            className="evidence-pill"
+            title={fullTitle ? `${fullTitle} (${sp.sessionId})` : sp.sessionId}
+            onClick={() => onOpenSession(sp.sessionId, sp.startTurnId)}
+          >
+            <span className={fullTitle ? 'truncate' : 'truncate mono'}>{shortTitle}</span>
+            <ArrowUpRight size={12} strokeWidth={1.6} />
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
-    <div className="page-reports">
+    <div className={`page-reports ${isVisualActive ? 'is-visual' : ''}`}>
       <header
+        className="no-print"
         style={{
           display: 'flex',
           flexWrap: 'wrap',
@@ -185,7 +243,7 @@ export function ReportsPage({
       {reports.length > 0 && (
         <div
           data-testid="reports-list"
-          className="reports-switcher"
+          className="reports-switcher no-print"
           role="tablist"
           aria-label={bi('已生成报告列表', 'Saved reports')}
         >
@@ -282,21 +340,7 @@ export function ReportsPage({
               </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <button
-                type="button"
-                className="mac-btn"
-                onClick={() => {
-                  const plain = markdownToPlainText(activeReport.body);
-                  void navigator.clipboard
-                    .writeText(plain)
-                    .then(() => onToast(bi('已复制纯文本', 'Plain text copied')))
-                    .catch(() => onToast(bi('复制失败', 'Copy failed')));
-                }}
-              >
-                <Copy size={13} strokeWidth={1.6} />
-                <span>{bi('复制纯文本', 'Copy Plain Text')}</span>
-              </button>
+            <div className="report-actions no-print">
               {editing ? (
                 <>
                   <button
@@ -317,17 +361,69 @@ export function ReportsPage({
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  className="mac-btn"
-                  onClick={() => {
-                    if (guardDemoWrite()) return;
-                    setEditDraft(activeReport.body);
-                    setEditing(true);
-                  }}
-                >
-                  {bi('编辑', 'Edit')}
-                </button>
+                <>
+                  <div
+                    className="mac-seg"
+                    role="tablist"
+                    data-testid="report-view-toggle"
+                    aria-label={bi('视图切换', 'Report view mode')}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === 'visual'}
+                      data-view-mode="visual"
+                      className={`mac-seg-btn ${viewMode === 'visual' ? 'on' : ''}`}
+                      onClick={() => handleSetViewMode('visual')}
+                    >
+                      {bi('可视化', 'Visual')}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === 'plain'}
+                      data-view-mode="plain"
+                      className={`mac-seg-btn ${viewMode === 'plain' ? 'on' : ''}`}
+                      onClick={() => handleSetViewMode('plain')}
+                    >
+                      {bi('纯文本', 'Plain')}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="mac-btn"
+                    data-testid="report-export-pdf"
+                    onClick={() => window.print()}
+                  >
+                    <Printer size={13} strokeWidth={1.6} />
+                    <span>{bi('导出 PDF', 'Export PDF')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mac-btn"
+                    onClick={() => {
+                      const plain = markdownToPlainText(activeReport.body);
+                      void navigator.clipboard
+                        .writeText(plain)
+                        .then(() => onToast(bi('已复制纯文本', 'Plain text copied')))
+                        .catch(() => onToast(bi('复制失败', 'Copy failed')));
+                    }}
+                  >
+                    <Copy size={13} strokeWidth={1.6} />
+                    <span>{bi('复制纯文本', 'Copy Plain Text')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mac-btn"
+                    onClick={() => {
+                      if (guardDemoWrite()) return;
+                      setEditDraft(activeReport.body);
+                      setEditing(true);
+                    }}
+                  >
+                    {bi('编辑', 'Edit')}
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -340,32 +436,22 @@ export function ReportsPage({
               value={editDraft}
               onChange={(e) => setEditDraft(e.target.value)}
             />
+          ) : viewMode === 'visual' ? (
+            <ReportVisualView
+              report={activeReport}
+              gap={gap}
+              refreshKey={refreshKey}
+              fullCalendarYear={isFullCalendarYearRange(activeReport)}
+              evidenceCount={activeReport.basis.spans.length}
+              evidenceSlot={activeReport.basis.spans.length > 0 ? renderEvidencePills(activeReport) : undefined}
+            />
           ) : (
             <MarkdownView text={activeReport.body} />
           )}
 
-          {activeReport.basis.spans.length > 0 && (
-            <div className="hair-t" style={{ paddingTop: 14, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {activeReport.basis.spans.map((sp, idx) => {
-                const fullTitle = sp.sessionTitle?.trim() || '';
-                const shortTitle = fullTitle
-                  ? fullTitle.length > 24
-                    ? `${fullTitle.slice(0, 24)}…`
-                    : fullTitle
-                  : sp.sessionId.split(':').slice(1).join(':').slice(0, 12) || sp.sessionId;
-                return (
-                  <button
-                    key={`${sp.sessionId}-${sp.startTurnId ?? idx}`}
-                    type="button"
-                    className="evidence-pill"
-                    title={fullTitle ? `${fullTitle} (${sp.sessionId})` : sp.sessionId}
-                    onClick={() => onOpenSession(sp.sessionId, sp.startTurnId)}
-                  >
-                    <span className={fullTitle ? 'truncate' : 'truncate mono'}>{shortTitle}</span>
-                    <ArrowUpRight size={12} strokeWidth={1.6} />
-                  </button>
-                );
-              })}
+          {(editing || viewMode === 'plain') && activeReport.basis.spans.length > 0 && (
+            <div className="hair-t" style={{ paddingTop: 14 }}>
+              {renderEvidencePills(activeReport)}
             </div>
           )}
         </article>

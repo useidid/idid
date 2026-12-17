@@ -388,7 +388,8 @@ function finish(kind: SessionKind, turn: OpenTurn): CodexTurn {
     endedAt: turn.endedAt ?? (turn.lastAt > turn.firstAt ? Math.max(turn.lastAt, turn.startedAt) : null),
     initiator: initiatorOf(kind, turn),
     initiatorRaw: turn.trigger,
-    inputText: input?.join('\n\n') ?? null,
+    // Codex guardian/system review sessions repeat huge review prompts; drop input text while keeping tokens and verdict.
+    inputText: kind === 'system' ? null : (input?.join('\n\n') ?? null),
     conclusionText: conclusion,
     commentaryText: earlier.length > 0 ? earlier.map((reply) => reply.text).join('\n\n') : null,
     status: turn.status,

@@ -250,6 +250,7 @@ export interface AnnualSummaryResponse {
   persona: AnnualPersona;
   topGroups: DashboardGroup[];
   agentBreakdown: AgentBreakdownItem[];
+  overview?: OverviewResponse;
 }
 
 export interface HeatmapDay {
@@ -809,6 +810,7 @@ export const api = {
       gap: number;
       groupBy: 'topic' | 'repo';
       scope?: ScopeFilter;
+      includeOverview?: boolean;
     },
     signal?: AbortSignal,
   ) => {
@@ -819,6 +821,7 @@ export const api = {
     });
     if (params.year !== undefined) q.set('year', String(params.year));
     if (params.scope && params.scope !== 'all') q.set('scope', params.scope);
+    if (params.includeOverview) q.set('includeOverview', '1');
     return request<AnnualSummaryResponse>(`/api/annual-summary?${q}`, { signal });
   },
   heatmap: (

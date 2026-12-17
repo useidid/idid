@@ -6,7 +6,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { listPlugins, preparePluginRun, resolveReportKind } from '../src/core/plugins.ts';
-import { annualHighlights } from '../src/core/web.ts';
+import { stats } from '../src/core/stats.ts';
+import { ADHOC_GROUP_ID, annualHighlights, dashboardOverview } from '../src/core/web.ts';
 import { listInsights, setTopicLinks, upsertTopic, writeInsight, writeTopicProgress } from '../src/core/write.ts';
 import { ingestSession } from '../src/ingest.ts';
 import { openDatabase } from '../src/schema.ts';
@@ -519,7 +520,114 @@ test('GET /api/annual-summary serves structured annual highlights over HTTP', as
   assert.equal(body.byMonth[4]?.sessions, 1);
   assert.ok(body.persona.id);
   assert.equal(body.topGroups.length, 1);
+  assert.equal((body as Record<string, unknown>).overview, undefined, 'overview must be omitted unless includeOverview=1');
+
+  // Verify includeOverview=1 embeds the exact same compact overview and keeps cache keys isolated
+  const resWithOv = await fetch(
+    `http://127.0.0.1:${port}/api/annual-summary?year=2026&tz=UTC&gap=10&groupBy=repo&includeOverview=1`,
+  );
+  assert.equal(resWithOv.status, 200);
+  const bodyWithOv = (await resWithOv.json()) as {
+    from: number;
+    to: number;
+    overview?: Record<string, unknown>;
+  };
+  assert.ok(bodyWithOv.overview, 'includeOverview=1 must attach overview');
+  const directOvRes = await fetch(
+    `http://127.0.0.1:${port}/api/overview?from=${bodyWithOv.from}&to=${bodyWithOv.to}&tz=UTC&gap=10&groupBy=repo&compact=1`,
+  );
+  assert.equal(directOvRes.status, 200);
+  const directOv = (await directOvRes.json()) as Record<string, unknown>;
+  assert.deepEqual(bodyWithOv.overview, directOv);
 
   const badRes = await fetch(`http://127.0.0.1:${port}/api/annual-summary?year=1800`);
   assert.equal(badRes.status, 400);
+});
+
+test('stats({ sessionIds }) preserves global cross-session focus gaps and dashboardOverview pending/adhoc split sums to unlinked total', () => {
+  const db = openDatabase(':memory:');
+  try {
+    const t0 = Date.UTC(2026, 6, 1, 9, 0, 0);
+    const MIN = 60_000;
+    // Interleaved actions: p1@0m, a1@4m, p1@8m, a2@11m, a3@15m (all gaps <= 10m)
+    const p1 = 'claude-code:pend-1';
+    const a1 = 'claude-code:adhoc-1';
+    const a2 = 'claude-code:adhoc-2';
+    const a3 = 'claude-code:adhoc-3';
+    addSession(db, {
+      id: 'pend-1',
+      agent: 'claude-code',
+      turns: [
+        { id: 'p1-t1', startedAt: t0, endedAt: t0 + 1 * MIN, tools: [{ ok: true }] },
+        { id: 'p1-t2', startedAt: t0 + 8 * MIN, endedAt: t0 + 9 * MIN, tools: [{ ok: true }] },
+      ],
+    });
+    addSession(db, {
+      id: 'adhoc-1',
+      agent: 'claude-code',
+      turns: [{ id: 'a1-t1', startedAt: t0 + 4 * MIN, endedAt: t0 + 5 * MIN, tools: [{ ok: true }] }],
+    });
+    addSession(db, {
+      id: 'adhoc-2',
+      agent: 'claude-code',
+      turns: [{ id: 'a2-t1', startedAt: t0 + 11 * MIN, endedAt: t0 + 12 * MIN, tools: [{ ok: true }] }],
+    });
+    addSession(db, {
+      id: 'adhoc-3',
+      agent: 'claude-code',
+      turns: [{ id: 'a3-t1', startedAt: t0 + 15 * MIN, endedAt: t0 + 16 * MIN, tools: [{ ok: true }] }],
+    });
+    // Mark a1, a2, a3 as reviewed-and-skipped (adhoc), leaving p1 as pending
+    setTopicLinks(db, {
+      sessions: [
+        { sessionId: a1, links: [] },
+        { sessionId: a2, links: [] },
+        { sessionId: a3, links: [] },
+      ],
+      source: 'model',
+      engine: 'mcp:test',
+    });
+
+    const from = t0 - MIN;
+    const to = t0 + 30 * MIN;
+    // With global timeline, p1@8m follows a1@4m -> focus = 4m (NOT 8m from p1@0m!)
+    const p1Only = stats(db, { from, to, timezone: 'UTC', presenceGapMinutes: 10, sessionIds: [p1] });
+    assert.equal(p1Only.focus.timeMs, 4 * MIN);
+    assert.equal(p1Only.turns, 2);
+    assert.equal(p1Only.toolCalls.total, 2);
+
+    // Empty sessionIds short-circuits cleanly to zeros
+    const empty = stats(db, { from, to, timezone: 'UTC', presenceGapMinutes: 10, sessionIds: [] });
+    assert.equal(empty.focus.timeMs, 0);
+    assert.equal(empty.agent.timeMs, 0);
+    assert.equal(empty.turns, 0);
+    assert.equal(empty.toolCalls.total, 0);
+
+    // dashboardOverview split (pending < adhoc): pending + adhoc === unlinked total bucket
+    const assertSplitMatchesTotal = () => {
+      const full = stats(db, { from, to, timezone: 'UTC', presenceGapMinutes: 10 });
+      const unlinkedTotal = full.byTopic.find((x) => x.topicId === null)!;
+      assert.ok(unlinkedTotal);
+      const ov = dashboardOverview(db, { from, to, timezone: 'UTC', presenceGapMinutes: 10, groupBy: 'topic', compact: true });
+      const pendingGroup = ov.groups.find((g) => g.id === null)!;
+      const adhocGroup = ov.groups.find((g) => g.id === ADHOC_GROUP_ID)!;
+      assert.ok(pendingGroup && adhocGroup);
+      assert.equal(pendingGroup.focusTimeMs + adhocGroup.focusTimeMs, unlinkedTotal.focusTimeMs);
+      assert.equal(pendingGroup.agentTimeMs + adhocGroup.agentTimeMs, unlinkedTotal.agentTimeMs);
+      assert.equal(pendingGroup.turns + adhocGroup.turns, unlinkedTotal.turns);
+      assert.equal(pendingGroup.humanInputs + adhocGroup.humanInputs, unlinkedTotal.humanInputs);
+    };
+    assertSplitMatchesTotal();
+
+    // Add 3 more pending sessions so pending (4) > adhoc (3) and verify the opposite subtraction branch
+    for (let i = 2; i <= 4; i += 1) {
+      addSession(db, {
+        id: `pend-${i}`,
+        turns: [{ id: `p${i}-t1`, startedAt: t0 + (16 + i) * MIN, endedAt: t0 + (17 + i) * MIN }],
+      });
+    }
+    assertSplitMatchesTotal();
+  } finally {
+    db.close();
+  }
 });

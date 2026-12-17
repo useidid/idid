@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import type { Server } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
@@ -11,6 +11,7 @@ import { openBrowserUrl, shouldAutoOpenBrowser } from './browser.ts';
 import { hostsToSync, ididHome, isEphemeralNpxPath, loadConfig, resolveCliEntry, resolvedScheduleConfig } from './config.ts';
 import { installSkills } from './core/plugins.ts';
 import { stats } from './core/stats.ts';
+import { compactDatabase } from './core/write.ts';
 import { cleanupPendingUpdateArtifacts, EXIT_FOR_UPDATE_MARKER } from './core/updater.ts';
 import { seedDemoDatabase } from './demo.ts';
 import { InputError } from './errors.ts';
@@ -34,6 +35,7 @@ const USAGE = `usage:
                                                         instead, under the label given with --host
   idid stats         [--db <file>] [--days <n>] [--tz <zone>]
                                                         print counts and time for the last n days
+  idid compact       [--db <file>]                      clear duplicated Codex system review prompts and vacuum the database
   idid mcp           [--db <file>]                      serve the database to an agent over stdio
   idid install-skill                                    link or copy built-in skills into ~/.agents/skills, ~/.claude/skills & ~/.codex/skills
   idid schedule sync <on|off> [--minutes <n>]           install/remove native OS sync schedule (launchd / cron / Windows Task Scheduler)
@@ -281,6 +283,37 @@ const commands: Record<string, () => void | Promise<void>> = {
     if (!(days > 0)) throw new InputError(`--days takes a positive number, not "${values.days}"`);
     const to = Date.now();
     console.log(statsText(stats(open(), { from: to - days * 86_400_000, to, timezone: values.tz })));
+  },
+
+  compact() {
+    const dbPath = resolve(values.db);
+    const totalBytes = () => {
+      let sum = 0;
+      for (const file of [dbPath, `${dbPath}-wal`]) {
+        try {
+          sum += statSync(file).size;
+        } catch {
+          // file may not exist yet or was removed after checkpoint
+        }
+      }
+      return sum;
+    };
+    const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(2);
+    const before = totalBytes();
+    const db = open();
+    let result: { clearedTurns: number; clearedTextBytes: number };
+    try {
+      result = compactDatabase(db);
+    } finally {
+      db.close();
+    }
+    const after = totalBytes();
+    const saved = Math.max(0, before - after);
+    const detail =
+      result.clearedTurns === 0
+        ? '0 prompts to clear'
+        : `cleared ${result.clearedTurns} Codex system review prompts (${mb(result.clearedTextBytes)} MB text; token counts preserved)`;
+    console.log(`compacted ${dbPath}: ${detail}, ${mb(before)} MB -> ${mb(after)} MB (-${mb(saved)} MB)`);
   },
 
   mcp() {

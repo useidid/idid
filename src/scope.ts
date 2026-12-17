@@ -3,7 +3,7 @@ import { normalizePrivacyCwd, resolvedScopeConfig } from './config.ts';
 import type { Config, ScopeConfig, ScopeRule } from './config.ts';
 import { InputError } from './errors.ts';
 import { cwdMatchesPrefix } from './privacy.ts';
-import { all } from './schema.ts';
+import { all, get } from './schema.ts';
 import type { ScopeFilter, SessionKind, WorkScope } from './types.ts';
 
 export type ScopeOrigin =
@@ -114,15 +114,36 @@ function matchDataRules(
  * 3. Data-source rules (`config.scope.rules`): repoUrl/cwd (longest match) > host
  * 4. Global default fallback (`config.scope.defaultScope`)
  */
+function normalizeScopeConfig(configOrScope?: Config | ScopeConfig | null): ScopeConfig {
+  if (!configOrScope) return { defaultScope: 'none', rules: [] };
+  return 'defaultScope' in configOrScope ? configOrScope : resolvedScopeConfig(configOrScope);
+}
+
+/**
+ * Fast check matching `createScopeResolver(db, configOrScope).hasScopeConfig`
+ * without loading every topic, session, and topic_link into memory.
+ */
+export function hasScopeConfigConfigured(
+  db: DatabaseSync,
+  configOrScope?: Config | ScopeConfig | null,
+): boolean {
+  const scopeCfg = normalizeScopeConfig(configOrScope);
+  if (scopeCfg.enabled === false) return false;
+  if (scopeCfg.enabled === true || scopeCfg.defaultScope !== 'none' || scopeCfg.rules.length > 0) return true;
+  if (get<{ x: number }>(db, "SELECT 1 AS x FROM topics WHERE scope IN ('work', 'personal') LIMIT 1")) return true;
+  return (
+    get<{ x: number }>(
+      db,
+      "SELECT 1 AS x FROM sessions WHERE ignored = 0 AND manual_scope IN ('work', 'personal') LIMIT 1",
+    ) !== undefined
+  );
+}
+
 export function createScopeResolver(
   db: DatabaseSync,
   configOrScope?: Config | ScopeConfig | null,
 ): ScopeResolver {
-  const scopeCfg: ScopeConfig = !configOrScope
-    ? { defaultScope: 'none', rules: [] }
-    : 'defaultScope' in configOrScope
-      ? configOrScope
-      : resolvedScopeConfig(configOrScope);
+  const scopeCfg = normalizeScopeConfig(configOrScope);
 
   const topicRows = all<{ id: string; parentId: string | null; name: string; scope: WorkScope | null }>(
     db,

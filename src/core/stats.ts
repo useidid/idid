@@ -116,7 +116,14 @@ const TURNS = `
     LEFT JOIN sessions p ON s.kind <> 'main' AND p.id = s.parent_id`;
 
 /** For each turn in [from, to), the topics whose links cover it. */
-function topicsByTurn(db: DatabaseSync, from: Ms, to: Ms): Map<string, string[]> {
+function topicsByTurn(
+  db: DatabaseSync,
+  from: Ms,
+  to: Ms,
+  sessionIdsJson: string | null = null,
+): Map<string, string[]> {
+  const sessionClause =
+    sessionIdsJson === null ? '' : ' AND t.session_id IN (SELECT value FROM json_each(?))';
   const rows = all<{ turnId: string; topicId: string }>(
     db,
     `SELECT DISTINCT t.id AS turnId, l.topic_id AS topicId
@@ -129,13 +136,14 @@ function topicsByTurn(db: DatabaseSync, from: Ms, to: Ms): Map<string, string[]>
               SELECT id FROM turns WHERE started_at >= ? AND started_at < ?
               UNION
               SELECT turn_id FROM human_actions WHERE ts >= ? AND ts < ?
-            )
+            )${sessionClause}
         AND st.idx >= COALESCE(a.idx, 0)
         AND (b.idx IS NULL OR st.idx <= b.idx)`,
     from,
     to,
     from,
     to,
+    ...(sessionIdsJson === null ? [] : [sessionIdsJson]),
   );
   const topics = new Map<string, string[]>();
   for (const { turnId, topicId } of rows) {
@@ -174,22 +182,44 @@ const percent = (part: number, whole: number) => (whole === 0 ? 0 : Math.round((
 export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
   const gapMinutes = opts.presenceGapMinutes ?? 10;
   const idleMinutes = opts.maxIdleGapMinutes ?? DEFAULT_MAX_IDLE_GAP_MINUTES;
-  const inPeriod = 'SELECT id FROM turns WHERE started_at >= ? AND started_at < ?';
-  const worked = workedIn(db, idleMinutes * 60_000, inPeriod, opts.from, opts.to);
-  const topicsOf = topicsByTurn(db, opts.from, opts.to);
+  const allowedSessionIds = opts.sessionIds === undefined ? null : new Set(opts.sessionIds);
+  const emptySessionFilter = allowedSessionIds !== null && allowedSessionIds.size === 0;
+  const sessionIdsJson =
+    allowedSessionIds !== null && allowedSessionIds.size > 0
+      ? JSON.stringify([...allowedSessionIds])
+      : null;
+  const sessionClause = emptySessionFilter
+    ? ' AND 1 = 0'
+    : sessionIdsJson !== null
+      ? ' AND t.session_id IN (SELECT value FROM json_each(?))'
+      : '';
+  const sessionParams: (string | number)[] = sessionIdsJson !== null ? [sessionIdsJson] : [];
+
+  const inPeriod = emptySessionFilter
+    ? 'SELECT t.id FROM turns t WHERE 1 = 0'
+    : `SELECT t.id FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.kind = 'main' AND s.ignored = 0 AND t.started_at >= ? AND t.started_at < ?${sessionClause}`;
+  const worked = emptySessionFilter
+    ? () => [] as [Ms, Ms][]
+    : workedIn(db, idleMinutes * 60_000, inPeriod, opts.from, opts.to, ...sessionParams);
+  const topicsOf = emptySessionFilter
+    ? new Map<string, string[]>()
+    : topicsByTurn(db, opts.from, opts.to, sessionIdsJson);
   const wantedTopics =
     opts.topicId === undefined ? null : new Set(topicWithSubtopics(db, opts.topicId));
-  const allowedSessionIds = opts.sessionIds === undefined ? null : new Set(opts.sessionIds);
   const matches = (turn: TurnRow) => {
-    const canon = canonicalRepo(turn.repoUrl, turn.cwd);
-    return (
-      (allowedSessionIds === null || allowedSessionIds.has(turn.sessionId)) &&
-      (opts.agent === undefined || turn.agent === opts.agent) &&
-      (opts.host === undefined || turn.host === opts.host) &&
-      (opts.project === undefined ||
-        `${turn.repoUrl ?? ''} ${turn.cwd ?? ''} ${canon?.name ?? ''}`.includes(opts.project)) &&
-      (wantedTopics === null || (topicsOf.get(turn.id) ?? []).some((id) => wantedTopics.has(id)))
-    );
+    if (allowedSessionIds !== null && !allowedSessionIds.has(turn.sessionId)) return false;
+    if (opts.agent !== undefined && turn.agent !== opts.agent) return false;
+    if (opts.host !== undefined && turn.host !== opts.host) return false;
+    if (opts.project !== undefined) {
+      const canon = canonicalRepo(turn.repoUrl, turn.cwd);
+      if (!`${turn.repoUrl ?? ''} ${turn.cwd ?? ''} ${canon?.name ?? ''}`.includes(opts.project)) {
+        return false;
+      }
+    }
+    if (wantedTopics !== null && !(topicsOf.get(turn.id) ?? []).some((id) => wantedTopics.has(id))) {
+      return false;
+    }
+    return true;
   };
 
   const days = new Map<string, Stats['byDay'][number]>();
@@ -254,12 +284,15 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
   let agentTimeMs = 0;
   let uncappedTimeMs = 0;
 
-  const turns = all<TurnRow>(
-    db,
-    `${TURNS} WHERE t.started_at >= ? AND t.started_at < ? AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0 ORDER BY t.started_at`,
-    opts.from,
-    opts.to,
-  );
+  const turns = emptySessionFilter
+    ? []
+    : all<TurnRow>(
+        db,
+        `${TURNS} WHERE t.started_at >= ? AND t.started_at < ? AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0${sessionClause} ORDER BY t.started_at`,
+        opts.from,
+        opts.to,
+        ...sessionParams,
+      );
   for (const turn of turns) {
     if (!matches(turn)) continue;
     counted.add(turn.id);
@@ -314,28 +347,31 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
   }
 
   const toolCalls: Stats['toolCalls'] = { total: 0, failed: 0, approvedByHuman: 0, byCategory: {} };
-  for (const row of all<{
-    turnId: string;
-    category: ToolCategory;
-    total: number;
-    failed: number;
-    approved: number;
-  }>(
-    db,
-    `SELECT c.turn_id AS turnId, c.category, COUNT(*) AS total,
-            COALESCE(SUM(c.ok = 0), 0) AS failed,
-            COALESCE(SUM(c.approved_by = 'human'), 0) AS approved
-       FROM tool_calls c JOIN turns t ON t.id = c.turn_id
-      WHERE t.started_at >= ? AND t.started_at < ?
-      GROUP BY c.turn_id, c.category`,
-    opts.from,
-    opts.to,
-  )) {
-    if (!counted.has(row.turnId)) continue;
-    toolCalls.total += row.total;
-    toolCalls.failed += row.failed;
-    toolCalls.approvedByHuman += row.approved;
-    toolCalls.byCategory[row.category] = (toolCalls.byCategory[row.category] ?? 0) + row.total;
+  if (counted.size > 0) {
+    for (const row of all<{
+      turnId: string;
+      category: ToolCategory;
+      total: number;
+      failed: number;
+      approved: number;
+    }>(
+      db,
+      `SELECT c.turn_id AS turnId, c.category, COUNT(*) AS total,
+              COALESCE(SUM(c.ok = 0), 0) AS failed,
+              COALESCE(SUM(c.approved_by = 'human'), 0) AS approved
+         FROM tool_calls c JOIN turns t ON t.id = c.turn_id
+        WHERE t.started_at >= ? AND t.started_at < ?${sessionClause}
+        GROUP BY c.turn_id, c.category`,
+      opts.from,
+      opts.to,
+      ...sessionParams,
+    )) {
+      if (!counted.has(row.turnId)) continue;
+      toolCalls.total += row.total;
+      toolCalls.failed += row.failed;
+      toolCalls.approvedByHuman += row.approved;
+      toolCalls.byCategory[row.category] = (toolCalls.byCategory[row.category] ?? 0) + row.total;
+    }
   }
 
   // Focus time. The timeline is built from everyone's actions before any filter is applied:
@@ -345,21 +381,25 @@ export function stats(db: DatabaseSync, opts: StatsOptions): Stats {
     entry(turnById, id, () => get<TurnRow>(db, `${TURNS} WHERE t.id = ?`, id)!);
   // CROSS JOIN forces SQLite to drive from human_actions' partial time indexes
   // (turns_human_started / turns_interrupted_ended) instead of scanning sessions_ignored.
-  const actions = all<{ ts: Ms; turnId: string }>(
-    db,
-    `SELECT h.ts, h.turn_id AS turnId
-       FROM human_actions h
-      CROSS JOIN sessions s ON s.id = h.session_id
-       LEFT JOIN sessions p ON s.kind <> 'main' AND p.id = s.parent_id
-      WHERE h.ts >= ? AND h.ts < ?
-        AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0
-      ORDER BY h.ts`,
-    opts.from,
-    opts.to,
-  );
+  // Keep the full unfiltered timeline so `actions[i - 1]` preserves exact cross-session pauses.
+  const actions = emptySessionFilter
+    ? []
+    : all<{ ts: Ms; turnId: string; sessionId: string }>(
+        db,
+        `SELECT h.ts, h.turn_id AS turnId, h.session_id AS sessionId
+           FROM human_actions h
+          CROSS JOIN sessions s ON s.id = h.session_id
+           LEFT JOIN sessions p ON s.kind <> 'main' AND p.id = s.parent_id
+          WHERE h.ts >= ? AND h.ts < ?
+            AND s.ignored = 0 AND COALESCE(p.ignored, 0) = 0
+          ORDER BY h.ts`,
+        opts.from,
+        opts.to,
+      );
   let focusTimeMs = 0;
   let focusActions = 0;
   actions.forEach((action, i) => {
+    if (allowedSessionIds !== null && !allowedSessionIds.has(action.sessionId)) return;
     const turn = turnOf(action.turnId);
     if (!matches(turn)) return;
     focusActions += 1;
