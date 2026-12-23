@@ -299,22 +299,22 @@ export function UpdateModal({ open, status, onStatusChange, onClose, onToast }: 
                         {bi('杀软提示说明：', 'Antivirus note: ')}
                       </strong>
                       {bi(
-                        'idid 桌面版为未购买商业签名的开源构建，自动更新需要替换本地 idid.exe，360、火绒或 Windows Defender 可能会弹出拦截提示，属正常现象；选择「允许」或改用下方手动下载即可。',
-                        'idid desktop is an unsigned open-source build. Replacing idid.exe in place may prompt Windows Defender, 360, or Huorong — this is expected. Choose Allow or use the manual download link below.',
+                        'idid 桌面版未购买商业签名，替换 idid.exe 时可能触发 Windows Defender、360 或火绒拦截，放行或改用下方手动下载即可。',
+                        'idid desktop is unsigned; replacing idid.exe may prompt Windows Defender, 360, or Huorong. Choose Allow or use the manual download below.',
                       )}
                     </div>
                     <div>
                       {bi(
-                        '更新全程不触碰你的会话与配置目录（~/.idid），新版启动后会自动清理全部临时包与旧版备份，不额外占用磁盘。',
-                        'Your data folder (~/.idid) is never touched, and all temporary archives and backups are automatically deleted right after restart.',
+                        '不会改动 ~/.idid 数据目录，重启后自动清理临时文件与旧版备份。',
+                        'Your ~/.idid data folder is untouched; temporary files and old backups are cleaned up after restart.',
                       )}
                     </div>
                   </>
                 ) : isMac ? (
                   <div>
                     {bi(
-                      '点击后会自动下载并替换 idid.app 完成更新。全程不触碰 ~/.idid 数据目录，重启到新版后会自动清理临时文件与旧版备份，不留多余文件。',
-                      'Downloads the update and replaces idid.app automatically. Your ~/.idid data is never touched, and temporary files and backups are automatically deleted after restart.',
+                      '点击后自动下载并替换 idid.app。不会改动 ~/.idid 数据目录，重启后自动清理临时文件与旧版备份。',
+                      'Downloads and replaces idid.app automatically. Your ~/.idid data folder is untouched; temporary files and old backups are cleaned up after restart.',
                     )}
                   </div>
                 ) : null}

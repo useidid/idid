@@ -17,7 +17,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import { InputError } from '../errors.ts';
 import { createScopeResolver } from '../scope.ts';
 import type { ScopeFilter } from '../types.ts';
-import { buildInsightBriefing, buildYearlyReportBriefing, isInsightBriefingPlugin } from './insight-briefing.ts';
+import {
+  buildDailyPlanBriefing,
+  buildInsightBriefing,
+  buildYearlyReportBriefing,
+  isInsightBriefingPlugin,
+} from './insight-briefing.ts';
 
 export interface PromptPlugin {
   id: string;
@@ -212,7 +217,17 @@ export function preparePluginRun(
         : `报告类型：${reportKind}（调用 write_insight 时请严格传入 kind: "${reportKind}"、periodStart: "${params.from ?? ''}"、periodEnd: "${params.to ?? ''}"、scope: "${activeScope}"）`,
     );
   }
-  if (activeScope !== 'all' && (plugin.id === 'weekly-report' || isInsightBriefingPlugin(plugin.id))) {
+  if (plugin.id === 'daily-plan' && (params.from || params.to)) {
+    contextLines.push(
+      isEn
+        ? `Plan target: pass exact kind: "daily-plan", periodStart: "${params.from ?? ''}", periodEnd: "${params.to ?? ''}", scope: "${activeScope}" to write_insight.`
+        : `今日计划写入参数：调用 write_insight 时请严格传入 kind: "daily-plan"、periodStart: "${params.from ?? ''}"、periodEnd: "${params.to ?? ''}"、scope: "${activeScope}"。`,
+    );
+  }
+  if (
+    activeScope !== 'all' &&
+    (plugin.id === 'weekly-report' || plugin.id === 'daily-plan' || isInsightBriefingPlugin(plugin.id))
+  ) {
     const zhLabel = activeScope === 'work' ? '仅工作会话' : '仅个人会话';
     contextLines.push(
       isEn
@@ -283,6 +298,16 @@ export function preparePluginRun(
       scopeConfig: params.scopeConfig,
     });
     prepackedBriefing = yearlyBriefing.markdown;
+  } else if (params.db && plugin.id === 'daily-plan') {
+    const planBriefing = buildDailyPlanBriefing(params.db, {
+      from: params.from,
+      to: params.to,
+      timezone: params.timezone,
+      lang: params.lang,
+      scope: activeScope,
+      scopeConfig: params.scopeConfig,
+    });
+    prepackedBriefing = planBriefing.markdown;
   }
 
   const prompt = [

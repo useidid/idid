@@ -79,6 +79,7 @@ test('revision 2026-07-28: the server describes itself and lists its tools witho
     list.result.tools.map((each: Rec) => each.name),
     [
       'overview',
+      'search_sessions',
       'read_session',
       'read_human_inputs',
       'stats',
@@ -135,7 +136,7 @@ test('earlier revisions: a handshake, then requests that state nothing', () => {
   assert.equal(mcp.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } }), null);
   assert.deepEqual((mcp.handle(legacyRequest('ping')) as Rec).result, {});
 
-  assert.equal((mcp.handle(legacyRequest('tools/list')) as Rec).result.tools.length, 15);
+  assert.equal((mcp.handle(legacyRequest('tools/list')) as Rec).result.tools.length, 16);
   const linked = mcp.handle(
     legacyRequest('tools/call', { name: 'write_annotation', arguments: { kind: 'summary', sessionId: a, text: 'short' } }),
   ) as Rec;
@@ -334,7 +335,7 @@ test('over stdio, revision 2026-07-28: discover, list, call, and leave when the 
   assert.equal(discover.id, probe.id);
   assert.deepEqual(discover.result.supportedVersions, ['2026-07-28']);
 
-  assert.equal((await ask(request('tools/list'))).result.tools.length, 15);
+  assert.equal((await ask(request('tools/list'))).result.tools.length, 16);
 
   const overview = await ask(request('tools/call', { name: 'overview', arguments: { limit: 5 } }));
   assert.equal(overview.result.isError, false);
@@ -390,7 +391,7 @@ test('over stdio, earlier revisions: handshake, list, call', async (t) => {
   assert.equal(hello.result.protocolVersion, '2025-11-25');
   write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
 
-  assert.equal((await ask(legacyRequest('tools/list'))).result.tools.length, 15);
+  assert.equal((await ask(legacyRequest('tools/list'))).result.tools.length, 16);
   const numbers = await ask(
     legacyRequest('tools/call', { name: 'stats', arguments: { from: '2026-01-01', to: '2026-01-02' } }),
   );

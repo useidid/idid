@@ -83,6 +83,7 @@ function buildStalledHandoff(
   opts: { idleDays: number; latestSessionId: string; timezone: string },
 ): string {
   const statusMap: Record<TopicStatus, string> = {
+    planned: '待开始',
     active: '进行中',
     done: '已完成',
     stalled: '已搁置',
@@ -1396,6 +1397,8 @@ export interface TopicTreeNode extends Topic {
   totalSessions: number;
   totalAgentTimeMs: number;
   lastActiveAt: Ms | null;
+  nextStep: string | null;
+  progressSummary: string | null;
   children: TopicTreeNode[];
 }
 
@@ -1418,6 +1421,8 @@ export function topicTree(
     totalSessions: number;
     totalAgentTimeMs: number;
     lastActiveAt: Ms | null;
+    nextStep: string | null;
+    progressSummary: string | null;
   })[];
 } {
   const scopeFilter = opts.scope ?? 'all';
@@ -1492,6 +1497,7 @@ export function topicTree(
   }
 
   const byId = new Map(topics.map((t) => [t.id, t]));
+  const progressByTopic = topics.length > 0 ? listLatestTopicProgress(db, topics.map((t) => t.id)) : new Map();
   const childIds = new Map<string, string[]>();
   const rootIds: string[] = [];
   for (const t of topics) {
@@ -1530,6 +1536,7 @@ export function topicTree(
       if (at !== undefined && (lastActiveAt === null || at > lastActiveAt)) lastActiveAt = at;
     }
     const ts = resolver.resolveTopic(id);
+    const prog = progressByTopic.get(id);
     return {
       ...t,
       effectiveScope: ts.effectiveScope,
@@ -1539,6 +1546,8 @@ export function topicTree(
       totalSessions: total.size,
       totalAgentTimeMs,
       lastActiveAt,
+      nextStep: prog?.nextStep ?? null,
+      progressSummary: prog?.summary ?? null,
       children: (childIds.get(id) ?? []).map((cid) => buildNode(cid, depth + 1)),
     };
   };
@@ -1565,6 +1574,8 @@ export function topicTree(
     totalSessions: number;
     totalAgentTimeMs: number;
     lastActiveAt: Ms | null;
+    nextStep: string | null;
+    progressSummary: string | null;
   })[] = [];
   const flatten = (nodes: TopicTreeNode[]) => {
     for (const n of nodes) {

@@ -851,7 +851,7 @@ export function SessionDrawer({
                       >
                         <span>
                           {bi(`第 ${idx + 1} 轮`, `Turn ${idx + 1}`)} · {fmtMonthDay(t.startedAt)} {formatLocalTime(t.startedAt)}
-                          {!t.own ? bi(' · 继承自源会话', ' · inherited') : ''}
+                          {!t.own ? bi(' · 继承自原对话', ' · inherited') : ''}
                         </span>
                         {t.status === 'interrupted' && (
                           <span style={{ color: 'var(--c-amber)' }}>{bi('中途中断', 'Interrupted')}</span>

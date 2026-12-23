@@ -647,9 +647,10 @@ export function TopicDetailPage({
             ariaLabel={bi('事情状态', 'Topic status')}
             menuMinWidth={112}
             options={[
+              { value: 'planned', label: statusLabel('planned') },
               { value: 'active', label: statusLabel('active') },
-              { value: 'done', label: statusLabel('done') },
               { value: 'stalled', label: statusLabel('stalled') },
+              { value: 'done', label: statusLabel('done') },
               { value: 'archived', label: statusLabel('archived') },
             ]}
           />
@@ -926,12 +927,12 @@ export function TopicDetailPage({
             <div style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, flex: '1 1 280px' }}>
               {sessions.length > 0
                 ? bi(
-                    `尚未生成该事情的进展总结，可基于下方 ${sessions.length} 场对话自动提炼，或直接手动填写现状与下一步。`,
-                    `No progress summary yet. Distill status and milestones from ${sessions.length} linked sessions, or write it manually.`,
+                    `还没有进展总结，可基于下方 ${sessions.length} 场对话生成，或手动填写。`,
+                    `No progress summary yet. Generate from ${sessions.length} linked sessions below, or write manually.`,
                   )
                 : bi(
-                    '该事情下暂无关联对话，可直接手动填写进展，或在归入对话后由 AI 生成。',
-                    'No linked sessions yet. Write progress manually now, or link sessions to generate with AI.',
+                    '暂无关联对话，可先手动填写进展，或在归入对话后生成。',
+                    'No linked sessions yet. Write progress manually now, or link sessions to generate.',
                   )}
             </div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>

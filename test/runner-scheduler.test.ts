@@ -2043,7 +2043,14 @@ test('desktop startup catch-up: overdue schedule slots, persisted state, disable
   // Case A: schedules OFF -> only syncs, starts ZERO AI jobs
   const sOff = makeScheduler();
   const resOff = await sOff.runStartupCatchUp({ nowMs: monMorning });
-  assert.deepEqual(resOff, { synced: true, triggeredAutoClassify: false, triggeredWeeklyConsolidate: false });
+  assert.deepEqual(resOff, {
+    synced: true,
+    triggeredAutoClassify: false,
+    triggeredWeeklyConsolidate: false,
+    triggeredDailyReport: false,
+    triggeredWeeklyReport: false,
+    triggeredDailyPlan: false,
+  });
   assert.equal(syncCalls, 1);
   assert.deepEqual(startedPlugins, []);
 

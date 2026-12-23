@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Moon, PanelLeft, Search, Sun } from 'lucide-react';
-import { api } from './api.ts';
+import { api, formatLocalDate } from './api.ts';
 import type {
   CliRunnerId,
+  InsightItem,
   OverviewResponse,
   PromptPlugin,
   RunBatchMode,
@@ -17,6 +18,7 @@ import type {
 } from './api.ts';
 import { AboutMePage } from './components/AboutMePage.tsx';
 import { CommandSearch } from './components/CommandSearch.tsx';
+import { DailyPlanDrawer, findTodayDailyPlan } from './components/DailyPlanDrawer.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { JobDock } from './components/JobDock.tsx';
 import { ReportsPage } from './components/ReportsPage.tsx';
@@ -33,6 +35,7 @@ import { Sidebar } from './components/Sidebar.tsx';
 import type { SpaceRoute } from './components/Sidebar.tsx';
 import { TodayPage } from './components/TodayPage.tsx';
 import { TopicDetailPage } from './components/TopicDetailPage.tsx';
+import { TopicsOverviewPage } from './components/TopicsOverviewPage.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
 import { useI18n } from './i18n.ts';
 import { IS_STATIC_DEMO, currentBrowserUrl, formatBrowserUrl, readLocationState } from './router.ts';
@@ -111,10 +114,13 @@ export function App() {
 
   const [jobs, setJobs] = useState<RunnerJob[]>([]);
   const [demoMode, setDemoMode] = useState(false);
+  const [desktopFromServer, setDesktopFromServer] = useState(false);
   const [totalSessions, setTotalSessions] = useState<number | null>(null);
   const [classifiedSessions, setClassifiedSessions] = useState<number | null>(null);
   const [syncState, setSyncState] = useState<SyncProgressState | null>(null);
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
+  const lastSyncAtRef = useRef<number | null>(null);
+  const lastVisibilityCheckRef = useRef(0);
   const [syncTask, setSyncTask] = useState<SyncTaskState | null>(null);
   const [pendingRun, setPendingRun] = useState<RunRequest | null>(null);
   const [drawer, setDrawer] = useState<DrawerState>(() =>
@@ -123,6 +129,8 @@ export function App() {
       : null,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [dailyPlanOpen, setDailyPlanOpen] = useState(false);
+  const [todayPlan, setTodayPlan] = useState<InsightItem | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const updateCheckedRef = useRef(false);
@@ -242,6 +250,7 @@ export function App() {
       setSearchOpen(false);
       setPendingRun(null);
       setSettingsOpen(false);
+      setDailyPlanOpen(false);
       setSideDrawerOpen(false);
     };
     window.addEventListener('popstate', onPop);
@@ -323,17 +332,20 @@ export function App() {
   // Load shared shell data
   const loadShellData = useCallback(async () => {
     try {
-      const [topicRes, plugRes, unclassRes, runnersRes] = await Promise.all([
+      const [topicRes, plugRes, unclassRes, runnersRes, planRes] = await Promise.all([
         api.topics(workScope, { lite: true }),
         api.plugins(),
         api.unclassified({ days: 7, limit: 1 }),
         api.runners(),
+        api.insights('daily-plan', undefined, workScope).catch(() => ({ insights: [] as InsightItem[] })),
       ]);
       setTopics(topicRes.roots);
       setFlatTopics(topicRes.flat);
       setPlugins(plugRes.plugins);
       setUnclassifiedCount(unclassRes.total);
+      setTodayPlan(findTodayDailyPlan(planRes.insights));
       setDemoMode(Boolean(runnersRes.demoMode));
+      if (runnersRes.desktop !== undefined) setDesktopFromServer(Boolean(runnersRes.desktop));
       if (!runnersRes.demoMode && !updateCheckedRef.current) {
         updateCheckedRef.current = true;
         api
@@ -355,7 +367,13 @@ export function App() {
         runnersRes.schedule?.lastLocalSyncAt ?? 0,
         runnersRes.schedule?.lastRemoteSyncAt ?? 0,
       );
-      if (latestSync > 0) setLastSyncAt((prev) => (prev && prev > latestSync ? prev : latestSync));
+      if (latestSync > 0) {
+        setLastSyncAt((prev) => {
+          const next = prev && prev > latestSync ? prev : latestSync;
+          lastSyncAtRef.current = next;
+          return next;
+        });
+      }
       const runningFromServer = runnersRes.jobs.filter((j) => j.status === 'running');
       if (runningFromServer.length > 0) {
         setJobs((prev) => {
@@ -373,6 +391,32 @@ export function App() {
     void loadShellData();
   }, [loadShellData, refreshKey]);
 
+  const isDesktop = desktopFromServer || Boolean(updateStatus?.installKind && updateStatus.installKind !== 'cli');
+
+  // Tauri 2 WebView silently blocks target="_blank" windows; route external http(s) links through the local server.
+  useEffect(() => {
+    if (!isDesktop || demoMode) return;
+    const onClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const target = e.target as Element | null;
+      const anchor = target?.closest?.('a[href][target="_blank"]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      let parsed: URL;
+      try {
+        parsed = new URL(anchor.href, window.location.href);
+      } catch {
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      e.preventDefault();
+      void api.openUrl(parsed.toString()).catch((err: Error) => {
+        showToast(bi(`打开链接失败：${err.message}`, `Failed to open link: ${err.message}`));
+      });
+    };
+    document.addEventListener('click', onClick);
+    return () => document.removeEventListener('click', onClick);
+  }, [isDesktop, demoMode, showToast, bi]);
+
   // In Demo mode, switching UI language immediately switches EN/ZH demo datasets
   const prevDemoLangRef = useRef(lang);
   useEffect(() => {
@@ -382,13 +426,53 @@ export function App() {
     }
   }, [lang, demoMode]);
 
-  // Live sync progress polling: poll every 1s whenever initial local sync OR manual/SSH sync is running,
-  // streaming real-time host/agent progress and logs into JobDock without blanking the active view.
+  useEffect(() => {
+    lastSyncAtRef.current = lastSyncAt;
+  }, [lastSyncAt]);
+
+  // Re-align with background sync when returning to the window/tab (throttled to 30s).
+  useEffect(() => {
+    if (demoMode) return;
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastVisibilityCheckRef.current < 30_000) return;
+      lastVisibilityCheckRef.current = now;
+      api
+        .runners()
+        .then((res) => {
+          if (typeof res.totalSessions === 'number') setTotalSessions(res.totalSessions);
+          if (typeof res.classifiedSessions === 'number') setClassifiedSessions(res.classifiedSessions);
+          if (res.syncState) setSyncState(res.syncState);
+          if (res.syncState?.running) return;
+          const latest = Math.max(
+            res.schedule?.lastLocalSyncAt ?? 0,
+            res.schedule?.lastRemoteSyncAt ?? 0,
+            res.syncState?.finishedAt ?? 0,
+          );
+          if (latest > (lastSyncAtRef.current ?? 0)) {
+            lastSyncAtRef.current = latest;
+            setLastSyncAt(latest);
+            setRefreshKey((k) => k + 1);
+          }
+        })
+        .catch(() => {
+          // ignore transient visibility probe failure
+        });
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [demoMode]);
+
+  // Live sync progress polling: poll every 1s whenever initial local sync, startup sync,
+  // background scheduled sync, or manual/SSH sync is running, and refresh the active view on completion.
   const anySyncRunning = Boolean(syncTask?.status === 'running' || syncState?.running);
   const initialSyncDoneCountRef = useRef(0);
+  const wasServerSyncRunningRef = useRef(false);
   useEffect(() => {
     if (!anySyncRunning) return;
     initialSyncDoneCountRef.current = syncState?.agentsDone.length ?? 0;
+    wasServerSyncRunningRef.current = Boolean(syncState?.running);
     const pollOnce = () => {
       api
         .runners()
@@ -407,12 +491,30 @@ export function App() {
                 logs: nextSync.logs && nextSync.logs.length > 0 ? nextSync.logs : prev.logs,
               };
             });
-            if (nextSync.initial) {
-              const nextDone = nextSync.agentsDone.length;
-              if (nextDone > initialSyncDoneCountRef.current || !nextSync.running) {
-                initialSyncDoneCountRef.current = nextDone;
-                setRefreshKey((k) => k + 1);
+            if (nextSync.running) {
+              wasServerSyncRunningRef.current = true;
+              if (nextSync.initial) {
+                const nextDone = nextSync.agentsDone.length;
+                if (nextDone > initialSyncDoneCountRef.current) {
+                  initialSyncDoneCountRef.current = nextDone;
+                  setRefreshKey((k) => k + 1);
+                }
               }
+            } else if (wasServerSyncRunningRef.current) {
+              wasServerSyncRunningRef.current = false;
+              const finishedAt = Math.max(
+                res.schedule?.lastLocalSyncAt ?? 0,
+                res.schedule?.lastRemoteSyncAt ?? 0,
+                nextSync.finishedAt ?? 0,
+              );
+              if (finishedAt > 0) {
+                setLastSyncAt((prev) => {
+                  const next = prev && prev > finishedAt ? prev : finishedAt;
+                  lastSyncAtRef.current = next;
+                  return next;
+                });
+              }
+              setRefreshKey((k) => k + 1);
             }
           }
         })
@@ -528,6 +630,7 @@ export function App() {
         setSearchOpen(false);
         setPendingRun(null);
         setSettingsOpen(false);
+        setDailyPlanOpen(false);
         setUpdateModalOpen((prev) => (prev && updateStatus?.progress.stage === 'applying' ? true : false));
         setShareState((s) => ({ ...s, open: false }));
         setSideDrawerOpen(false);
@@ -859,6 +962,9 @@ export function App() {
               totalSessions={totalSessions}
               classifiedSessions={classifiedSessions}
               syncState={syncState}
+              todayPlan={todayPlan}
+              onOpenDailyPlan={() => setDailyPlanOpen(true)}
+              onOpenTopics={() => navigate({ route: 'topics', sessionId: null, highlightTurnId: null })}
               onSyncNow={() => void handleTriggerSync()}
               onOpenSettings={() => setSettingsOpen(true)}
               onOpenCalendar={() => navigate({ route: 'review', sessionId: null, highlightTurnId: null })}
@@ -964,6 +1070,20 @@ export function App() {
             />
           )}
 
+          {route === 'topics' && (
+            <TopicsOverviewPage
+              topics={topics}
+              flatTopics={flatTopics}
+              gap={gap}
+              workScope={workScope}
+              refreshKey={refreshKey}
+              demoMode={demoMode}
+              onSelectTopic={(tid) => navigate({ route: 'topic', topicId: tid, sessionId: null, highlightTurnId: null })}
+              onTopicChanged={bump}
+              onToast={showToast}
+            />
+          )}
+
           {route === 'topic' && activeTopicId && (
             <TopicDetailPage
               topicId={activeTopicId}
@@ -992,6 +1112,30 @@ export function App() {
           )}
         </main>
       </div>
+
+      {/* Right Slide-Over Daily Plan Drawer */}
+      <DailyPlanDrawer
+        open={dailyPlanOpen}
+        plan={todayPlan}
+        flatTopics={flatTopics}
+        workScope={workScope}
+        demoMode={demoMode}
+        onClose={() => setDailyPlanOpen(false)}
+        onPlanUpdated={(next) => setTodayPlan(next)}
+        onRequestGenerate={() => {
+          const today = formatLocalDate(Date.now());
+          const tomorrow = formatLocalDate(Date.now() + 86_400_000);
+          requestRun({
+            pluginId: 'daily-plan',
+            from: today,
+            to: tomorrow,
+            rangeLabel: bi(`今天 · ${today}`, `Today · ${today}`),
+          });
+        }}
+        onSelectTopic={(tid) => navigate({ route: 'topic', topicId: tid, sessionId: null, highlightTurnId: null })}
+        onOpenSession={(sid, turnId) => openSession(sid, turnId ?? null)}
+        onToast={showToast}
+      />
 
       {/* Right Slide-Over Drawer (Session Reading & Crowded Day List) guarded by ErrorBoundary */}
       <ErrorBoundary

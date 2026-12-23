@@ -25,7 +25,7 @@
 
 ---
 
-`idid` reads your AI coding sessions across machines and agents into a single local SQLite database. Out of the box, you get a clean Today timeline, Day/Week/Month calendar, repository breakdown, 12-week activity heatmap, full handoff context, and a built-in local MCP server. Connect any of your local CLI agents (`claude`, `codex`, `agy`, `opencode`, `pi`, or `dsh`) to unlock incremental topic classification, a dedicated Reports view (daily/weekly/monthly/custom), and four structured review perspectives — with every conclusion linked straight back to the original transcript turns.
+`idid` reads your AI coding sessions across machines and agents into a single local SQLite database. Out of the box, you get a clean Today timeline, Day/Week/Month calendar, repository breakdown, 12-week activity heatmap, full handoff context, and a built-in local MCP server. Connect any of your local CLI agents (`claude`, `codex`, `agy`, `opencode`, `pi`, or `dsh`) to unlock deterministic batched `auto-classify` (processes the full selected range in batches, persisting after each), a dedicated Reports view (daily/weekly/monthly/annual/custom, with visual layout and PDF export), and four structured review perspectives — with every conclusion linked straight back to the original transcript turns.
 
 ## Preview
 
@@ -35,29 +35,34 @@ Track today's active work, 24-hour pulse, stalled topics that need attention, an
 ![idid Today view](docs/assets/preview-today.png)
 
 ### Calendar — Day / Week / Month Views
-Switch between topic-grouped and repository-grouped timelines (with automatic worktree and cross-machine repo merging). Pair it with the dedicated **Reports** space in the sidebar to draft and browse daily, weekly, monthly, or custom-range reports with inline editing, plain-text copy, and clickable transcript quotes.
+Switch between topic-grouped and repository-grouped timelines (with automatic worktree and cross-machine repo merging) to inspect daily rhythm, session durations, and multi-day streaks at a glance.
 
 ![idid Calendar week view](docs/assets/preview-calendar.png)
+
+### Reports — Visual & Plain-Text Multi-Period Reports
+Generate and browse daily, weekly, monthly, annual, or custom-range reports with a single-line date stepper. Real local stats automatically render KPIs, highlights, focus breakdown, and adaptive cadence bar charts (hover for details), alongside a one-click Visual / Plain-Text toggle, right-hand table-of-contents jump, inline editing, plain-text copy, and PDF export.
+
+![idid Reports visual view](docs/assets/preview-report.png)
 
 ### Insights — 12-Week Heatmap, Active Hours & 4 Review Perspectives
 Review how you collaborate with AI across four perspectives (Habits & Rules, Time & Focus, Decisions & Trade-offs, and Blockers & Habits) — every insight backed by clickable source links pointing to real turns.
 
 ![idid Insights view](docs/assets/preview-insights.png)
 
-### Focus Share Cards — Light & Dark Export
-Export clean focus cards for any day, week, or month directly from your local stats, with matching light and dark themes.
+### Focus Share Cards — 5 Structured Style Templates
+Export clean focus cards for any day, week, month, or year directly from your local stats across 5 style templates (**Light**, **Dark**, **Receipt**, **Aurora**, and **Terminal**), with one-click project-name hiding for privacy and 2× PNG copy or save.
 
-![idid Light and Dark Focus Share Cards](docs/assets/preview-share-cards.png)
+![idid 5-style Focus Share Cards](docs/assets/preview-share-cards.png)
 
 ## Quick Start
 
 Want to look around first with zero install? Open the **[Live Online Demo](https://useidid.github.io/idid/)** directly in your browser.
 
-Requires **Node.js `>= 22.16`** (uses built-in `node:sqlite`, `node:test`, and native TypeScript support — zero native build toolchains). Supports **macOS, Linux, and Windows** (remote SSH sync works with `rsync` or Windows built-in `ssh` + `tar`).
+Requires **Node.js `>= 22.16`** (uses built-in `node:sqlite`, `node:test`, and native TypeScript support). Supports **macOS, Linux, and Windows** (remote SSH sync works with `rsync` or Windows built-in `ssh` + `tar`).
 
 ### 1. Install & Start
 
-Zero configuration required. Install globally via npm and start `idid` — it opens `http://127.0.0.1:3777` in seconds (pass `--no-open` to stay headless; auto-open is skipped over SSH or CI) and indexes your local AI sessions in the background:
+Install globally via npm and start `idid` — it opens `http://127.0.0.1:3777` in seconds (pass `--no-open` to stay headless; auto-open is skipped over SSH or CI) and indexes your local AI sessions in the background:
 
 ```bash
 npm install -g useidid
@@ -73,7 +78,7 @@ The npm CLI (`npm install -g useidid`) remains the primary way to use `idid`. If
 - **macOS (Apple Silicon & Intel `.dmg`)**
 - **Windows (x64)**: portable `.zip` recommended (unzip anywhere and double-click `idid.exe`), plus an optional `setup.exe` installer
 
-The desktop app bundles Node.js 22, shares the exact same `~/.idid` data directory as the CLI, runs an incremental sync on launch, and stops cleanly with zero background processes when you close the window. See [desktop/README.md](desktop/README.md) for details.
+The desktop app bundles Node.js 22, shares the exact same `~/.idid` data directory as the CLI, runs an incremental sync on launch, and exits cleanly when you close the window. It also supports one-click in-app update checks (downloads and verifies releases from GitHub, swaps on restart, and cleans up temporary backups automatically; unsigned installers may trigger antivirus or SmartScreen warnings on Windows) and opens external links directly in your system default browser. See [desktop/README.md](desktop/README.md) for details.
 
 > **First-launch note (unnotarized builds)**:
 > - **macOS**: after dragging `idid.app` to Applications, run `xattr -cr /Applications/idid.app` once in Terminal (ad-hoc signed; no manual `codesign` needed).
@@ -89,6 +94,21 @@ npm run demo   # synthetic demo preview
 npm start      # start on your own local sessions
 ```
 
+### Common CLI Commands
+
+```bash
+idid                                                       # start local HTTP API and Web UI (same as idid serve)
+idid demo                                                  # launch preview with 100% synthetic demo data
+idid sync                                                  # collect sessions from configured hosts
+idid stats [--days <n>]                                    # print counts and time for the last n days
+idid topics [--status <planned|active|done|stalled|archived>] [--json]  # list topics with counts and latest progress
+idid topic <name-or-id> [--json]                           # show progress, milestones, and recent sessions
+idid compact                                               # clear duplicated Codex system review prompts and vacuum DB (keeps all token & time stats)
+idid mcp                                                   # serve the database to an agent over stdio
+idid install-skill                                         # link/copy built-in skills into ~/.agents, ~/.claude & ~/.codex
+idid schedule sync <on|off> [--minutes <n>]                # install/remove native OS sync schedule
+```
+
 ### Custom Data & Database Location
 
 By default, `idid` stores `idid.db`, `config.json`, and remote SSH mirrors in `~/.idid`:
@@ -97,7 +117,7 @@ By default, `idid` stores `idid.db`, `config.json`, and remote SSH mirrors in `~
   ```bash
   IDID_HOME=/path/to/idid-data idid
   ```
-- **Override only the SQLite database file** (works with `serve`, `sync`, `stats`, and `mcp`): pass `--db`
+- **Override only the SQLite database file** (works with `serve`, `sync`, `stats`, `topics`, `topic`, `compact`, and `mcp`): pass `--db`
   ```bash
   idid serve --db /path/to/custom.db
   ```
@@ -124,12 +144,12 @@ Want to add **Cursor**, **Windsurf**, **Cline**, or another agent? See the [6-st
 ```text
 Sources (Local & SSH)          Core (Local SQLite)           Consumers (Open & Swappable)
 ─────────────────────          ───────────────────           ────────────────────────────
-Claude Code · Codex       ──▶  sessions · turns         ──▶  15 Local MCP Tools (stdio)
-Antigravity · OpenCode         tool_calls · topics           10 Built-in SKILL.md Plugins
+Claude Code · Codex       ──▶  sessions · turns         ──▶  16 Local MCP Tools (stdio)
+Antigravity · OpenCode         tool_calls · topics           11 Built-in SKILL.md Plugins
 DSH · Pi · + Your Parser       annotations · insights        Web UI · ~/.idid/plugins/*.md
 ```
 
-Every built-in AI workflow — incremental topic classification, topic consolidation, daily/weekly/monthly reports, and all 4 review perspectives — is simply an open Markdown `SKILL.md` powered by `idid`'s **15 local MCP tools**. You can inspect, fork, or override any built-in skill, or drop your own custom plugin into `~/.idid/plugins/` with zero code changes.
+Every built-in AI workflow — deterministic batched topic classification, topic consolidation, daily plans, daily/weekly/monthly/annual reports, and all 4 review perspectives — is simply an open Markdown `SKILL.md` powered by `idid`'s **16 local MCP tools** (including `search_sessions` for keyword search across topics, sessions, and transcript turns). You can inspect, fork, or override any built-in skill, or drop your own custom plugin into `~/.idid/plugins/` with zero code changes.
 
 For example, save this 15-line file to `~/.idid/plugins/resume-highlights.md` to extract concrete engineering achievements from your last 30 days of sessions:
 
@@ -199,7 +219,8 @@ node scripts/idid.mjs install-skill
 
 - **Multi-Machine Sync Without Remote Daemons**: Open **Settings → Data Sources** to add remote Linux/macOS hosts over SSH (`user@host` or `~/.ssh/config` aliases), test connectivity in one click, and mirror session logs incrementally into your local machine.
 - **Work / Personal Separation (Optional)**: Off by default and toggled in **Settings**. Once enabled, the All / Work / Personal view switcher stays tucked in the Settings header bar so the main dashboard remains clean for screenshots, Focus Share Cards export without extra scope labels, and Reports & Insights are generated and stored independently per scope.
-- **Reversible Single-Session Ignore**: Mute one-off scratch or throwaway conversations from timelines, stats, and AI analysis without deleting anything — restore them anytime in Settings.
+- **Optional Scheduled Reports**: Off by default and enabled in **Settings → Schedule** (daily summary after 21:00; weekly report after Friday 18:00), guarded by a zero-token dirty check that skips automatically when there are no new active sessions in the period or the latest report already exists.
+- **Reversible Single-Session Ignore & Clean Project Grouping**: Mute one-off scratch or throwaway conversations from timelines, stats, and AI analysis without deleting anything — restore them anytime in Settings. Per-project stats (`byProject`) also fold Codex dated temporary folders and OS temp directories into `(unknown)` automatically while keeping the original `cwd` intact in SQLite.
 - **100% Local & Private**: Everything lives in `~/.idid/idid.db` (`0700` directory permissions). The web server binds strictly to `127.0.0.1` by default, never phones home, and never uploads transcripts.
 - **Automatic Secret Redaction**: API keys, bearer tokens, PEM blocks, and database passwords are stripped before storage (`src/redact.ts`).
 - **Per-Project Privacy Rules**: Mark sensitive repositories or directories as `stats_only` (keep timing and counts, drop all text) or `ignore` (never index and purge existing entries).

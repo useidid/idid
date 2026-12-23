@@ -586,7 +586,7 @@ export function ReportVisualView({
               <span className="report-kpi-value num">{agentMs > 0 ? fmtDuration(agentMs) : '0m'}</span>
               <span className="report-kpi-sub num">
                 {focusMs > 0
-                  ? bi(`并行杠杆 ${(agentMs / focusMs).toFixed(1)}×`, `${(agentMs / focusMs).toFixed(1)}× leverage`)
+                  ? bi(`AI 并行 ${(agentMs / focusMs).toFixed(1)}×`, `${(agentMs / focusMs).toFixed(1)}× AI parallel`)
                   : bi(`共 ${overview.stats.turns} 轮`, `${overview.stats.turns} turns`)}
               </span>
             </div>

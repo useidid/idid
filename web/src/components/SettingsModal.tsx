@@ -333,7 +333,7 @@ export function SettingsModal({
       await api.updateSettings({ hostDelete: name });
       await loadAll();
       onDataChanged();
-      onToast(bi(`已移除远程主机 ${name}（历史会话保留）`, `Removed SSH host ${name} (history kept)`));
+      onToast(bi(`已移除 SSH 主机 ${name}（历史对话保留）`, `Removed SSH host ${name} (history kept)`));
     } catch (err) {
       onToast((err as Error).message);
     } finally {
@@ -347,6 +347,9 @@ export function SettingsModal({
     remoteSyncMinutes?: number;
     autoClassify?: AutoClassifySchedule;
     weeklyConsolidate?: boolean;
+    autoDailyReport?: boolean;
+    autoWeeklyReport?: boolean;
+    autoDailyPlan?: boolean;
   }) => {
     if (guardDemoWrite()) return;
     setSaving(true);
@@ -368,7 +371,7 @@ export function SettingsModal({
     try {
       await api.updateSettings({ runner: { cli } });
       await loadAll();
-      onToast(bi('已更新默认执行器', 'Default runner updated'));
+      onToast(bi('已更新默认 CLI', 'Default CLI updated'));
     } catch (err) {
       onToast((err as Error).message);
     } finally {
@@ -501,7 +504,7 @@ export function SettingsModal({
       onToast(
         nextEnabled
           ? bi('已开启「工作 / 个人」区分', 'Work & Personal separation turned on')
-          : bi('已关闭「工作 / 个人」区分（已保存的规则与标记保留不动）', 'Work & Personal separation turned off (saved rules & tags kept)'),
+          : bi('已关闭「工作 / 个人」区分（已保存规则保留）', 'Work & Personal separation turned off (saved rules kept)'),
       );
     } catch (err) {
       onToast((err as Error).message);
@@ -756,7 +759,7 @@ export function SettingsModal({
             }}
           >
             {bi(
-              '当前处于 Demo 演示模式：全部会话均为内置虚构数据，你的真实数据库 (~/.idid/idid.db) 不会被读取或改动。',
+              'Demo 演示模式：全部对话均为内置虚构数据，不会读取或改动你的本地 ~/.idid/idid.db。',
               'Demo mode active: all sessions are built-in synthetic sample data; your real ~/.idid/idid.db is untouched.',
             )}
           </div>
@@ -1103,7 +1106,7 @@ export function SettingsModal({
                           <div style={{ fontSize: 12, color: 'var(--ink)', lineHeight: 1.5 }}>
                             {promptForHost.kind === 'after-disable'
                               ? bi(
-                                  `已停用 ${getAgentMeta(promptForHost.agent).name} 同步。是否一并清除 idid 库中已有的 ${promptForHost.sessions} 场记录？（仅删本地索引，不动原软件文件）`,
+                                  `已停用 ${getAgentMeta(promptForHost.agent).name} 同步，是否清除 idid 中的 ${promptForHost.sessions} 场记录？（仅删本地索引，不动原软件数据）`,
                                   `Paused ${getAgentMeta(promptForHost.agent).name} sync. Also clear its ${promptForHost.sessions} indexed sessions from idid? (Local index only; source app files stay untouched.)`,
                                 )
                               : bi(
@@ -1406,12 +1409,12 @@ export function SettingsModal({
                     <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2, lineHeight: 1.5 }}>
                       {scopeEnabled
                         ? bi(
-                            '可在上方切换当前视图；AI 归类与整理会自动判断归属，下方规则按需选填。',
-                            'Switch views in the bar above. AI auto-tags topics; optional rules below override by default, host, or repo.',
+                            '可在上方切换视图；AI 自动判断归属，下方规则按需配置。',
+                            'Switch views in the bar above. AI auto-tags topics; optional rules below override by host or repo.',
                           )
                         : bi(
-                            '默认关闭。开启后可分开查看、汇报和生成画像卡，AI 也会自动判断事情归属。',
-                            'Off by default. Turn on to separate views, reports, and cards — AI will also auto-tag topics.',
+                            '默认关闭。开启后可分开查看与汇报，AI 自动判断事情归属。',
+                            'Off by default. Turn on to separate views and reports — AI will also auto-tag topics.',
                           )}
                     </div>
                   </div>
@@ -1447,7 +1450,7 @@ export function SettingsModal({
                           {bi('默认归属', 'Default Scope')}
                         </span>
                         <span style={{ fontSize: 11, color: 'var(--ink-3)', marginLeft: 6 }}>
-                          {bi('未命中规则与事情时的兜底，保证每场对话都有归属', 'Fallback so every session belongs to Work or Personal')}
+                          {bi('未命中规则时的默认归属', 'Default scope when no rule matches')}
                         </span>
                       </div>
                       <div
@@ -1898,8 +1901,8 @@ export function SettingsModal({
                   <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 2 }}>
                     {data.schedule.lastWeeklyConsolidateSkippedReason ??
                       bi(
-                        '每周日 20:00 仅在有新归类变动时触发，合并重复并刷新进展',
-                        'Sundays at 20:00 when new changes exist; merges duplicates and refreshes progress',
+                        '每周日 20:00 有变动时自动整理',
+                        'Runs Sundays at 20:00 when changes exist',
                       )}
                   </div>
                 </div>
@@ -1911,6 +1914,106 @@ export function SettingsModal({
                   onClick={() => void updateSchedule({ weeklyConsolidate: !data.schedule.config.weeklyConsolidate })}
                 >
                   {data.schedule.config.weeklyConsolidate ? bi('已开启', 'On') : bi('已关闭', 'Off')}
+                </button>
+              </div>
+
+              <div
+                className="hair-t"
+                style={{
+                  padding: '12px 16px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>
+                    {bi('自动生成日报', 'Auto Daily Report')}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 2 }}>
+                    {data.schedule.lastDailyReportSkippedReason ??
+                      bi(
+                        '每天 21:00 后若今日有对话，自动生成今日小结',
+                        'After 21:00 daily, summarize today if active',
+                      )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="mac-btn"
+                  disabled={saving}
+                  style={{ color: data.schedule.config.autoDailyReport ? 'var(--c-green)' : 'var(--ink-3)' }}
+                  onClick={() => void updateSchedule({ autoDailyReport: !data.schedule.config.autoDailyReport })}
+                >
+                  {data.schedule.config.autoDailyReport ? bi('已开启', 'On') : bi('已关闭', 'Off')}
+                </button>
+              </div>
+
+              <div
+                className="hair-t"
+                style={{
+                  padding: '12px 16px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>
+                    {bi('自动生成周报', 'Auto Weekly Report')}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 2 }}>
+                    {data.schedule.lastWeeklyReportSkippedReason ??
+                      bi(
+                        '每周五 18:00 后若本周有对话，自动生成本周周报',
+                        'After Fri 18:00, summarize this week if active',
+                      )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="mac-btn"
+                  disabled={saving}
+                  style={{ color: data.schedule.config.autoWeeklyReport ? 'var(--c-green)' : 'var(--ink-3)' }}
+                  onClick={() => void updateSchedule({ autoWeeklyReport: !data.schedule.config.autoWeeklyReport })}
+                >
+                  {data.schedule.config.autoWeeklyReport ? bi('已开启', 'On') : bi('已关闭', 'Off')}
+                </button>
+              </div>
+
+              <div
+                className="hair-t"
+                style={{
+                  padding: '12px 16px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>
+                    {bi('自动生成今日计划', 'Auto Daily Plan')}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 2 }}>
+                    {data.schedule.lastDailyPlanSkippedReason ??
+                      bi(
+                        '每天 06:00 后有未完成事情或近期对话时自动生成',
+                        'After 06:00, draft today’s plan when active topics or recent sessions exist',
+                      )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-auto-daily-plan"
+                  className="mac-btn"
+                  disabled={saving}
+                  style={{ color: data.schedule.config.autoDailyPlan ? 'var(--c-green)' : 'var(--ink-3)' }}
+                  onClick={() => void updateSchedule({ autoDailyPlan: !data.schedule.config.autoDailyPlan })}
+                >
+                  {data.schedule.config.autoDailyPlan ? bi('已开启', 'On') : bi('已关闭', 'Off')}
                 </button>
               </div>
 
@@ -1958,16 +2061,16 @@ export function SettingsModal({
                 }}
               >
                 <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>{bi('自动整理使用的工具', 'Default CLI Tool')}</div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>{bi('默认 CLI', 'Default CLI')}</div>
                   <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 2 }}>
-                    {bi('后台定时归类时优先使用的本机 CLI', 'Preferred local CLI for background tasks')}
+                    {bi('定时任务默认使用的本机 CLI', 'Preferred local CLI for scheduled tasks')}
                   </div>
                 </div>
                 <MacSelect
                   disabled={saving}
                   value={data.runner.cli}
                   onChange={(val) => void updateRunnerCli(val as CliRunnerKind)}
-                  ariaLabel={bi('自动整理使用的工具', 'Default CLI Tool')}
+                  ariaLabel={bi('默认 CLI', 'Default CLI')}
                   align="right"
                   menuMinWidth={150}
                   options={(() => {

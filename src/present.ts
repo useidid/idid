@@ -1,4 +1,7 @@
 import type { Stats } from './core/stats.ts';
+import type { TopicDetailResponse } from './core/web.ts';
+import type { TopicCatalogEntry } from './core/write.ts';
+import { InputError } from './errors.ts';
 import { formatLocal } from './time.ts';
 
 export function formatDuration(ms: number): string {
@@ -130,4 +133,98 @@ export function statsText(s: Stats): string {
       ]),
     ),
   ].join('\n');
+}
+
+/**
+ * Resolves a CLI topic argument by exact id, then exact case-insensitive name,
+ * then unique case-insensitive substring match on name.
+ */
+export function resolveTopicMatch<T extends { id: string; name: string }>(topics: T[], query: string): T {
+  const trimmed = query.trim();
+  const byId = topics.find((t) => t.id === trimmed);
+  if (byId) return byId;
+  const lower = trimmed.toLowerCase();
+  const exact = topics.filter((t) => t.name.toLowerCase() === lower);
+  if (exact.length === 1) return exact[0]!;
+  if (exact.length > 1) {
+    throw new InputError(`multiple topics matched "${trimmed}": ${exact.map((t) => t.name).join(', ')}`);
+  }
+  const partial = topics.filter((t) => t.name.toLowerCase().includes(lower));
+  if (partial.length === 1) return partial[0]!;
+  if (partial.length > 1) {
+    throw new InputError(`multiple topics matched "${trimmed}": ${partial.map((t) => t.name).join(', ')}`);
+  }
+  throw new InputError(`topic not found: ${trimmed}`);
+}
+
+const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/** Formats a topic catalog as indented hierarchy text for `idid topics`. */
+export function topicsCatalogText(catalog: TopicCatalogEntry[], timezone: string): string {
+  if (catalog.length === 0) return 'No topics found.';
+  const byId = new Map(catalog.map((t) => [t.id, t]));
+  const children = new Map<string, TopicCatalogEntry[]>();
+  const roots: TopicCatalogEntry[] = [];
+  for (const t of catalog) {
+    if (t.parentId !== null && byId.has(t.parentId)) {
+      let arr = children.get(t.parentId);
+      if (!arr) children.set(t.parentId, (arr = []));
+      arr.push(t);
+    } else {
+      roots.push(t);
+    }
+  }
+  const lines: string[] = [];
+  const visit = (t: TopicCatalogEntry, depth: number, seen: Set<string>) => {
+    if (seen.has(t.id)) return;
+    seen.add(t.id);
+    const indent = '  '.repeat(depth);
+    const lastDate = t.lastActiveAt !== null ? `  ${formatLocal(t.lastActiveAt, timezone).slice(0, 10)}` : '';
+    const countLabel = `${t.sessions} ${t.sessions === 1 ? 'session' : 'sessions'}`;
+    lines.push(`${indent}${t.name}  [${t.status}]  ${countLabel}${lastDate}`);
+    if (t.progressSummary) lines.push(`${indent}  summary: ${oneLine(t.progressSummary)}`);
+    if (t.nextStep) lines.push(`${indent}  next: ${oneLine(t.nextStep)}`);
+    for (const child of children.get(t.id) ?? []) visit(child, depth + 1, seen);
+  };
+  const seen = new Set<string>();
+  for (const root of roots) visit(root, 0, seen);
+  return lines.join('\n');
+}
+
+/** Formats one topic's detail as readable plain text for `idid topic <name-or-id>`. */
+export function topicDetailText(detail: TopicDetailResponse, timezone: string): string {
+  const path = detail.breadcrumbs.map((b) => b.name).join(' / ') || detail.topic.name;
+  const lastDate =
+    detail.lastActiveAt !== null ? `  last active: ${formatLocal(detail.lastActiveAt, timezone).slice(0, 10)}` : '';
+  const lines: string[] = [
+    path,
+    `status: ${detail.topic.status}  sessions: ${detail.totalSessions}  agent: ${formatDuration(detail.totalAgentTimeMs)}${lastDate}`,
+  ];
+  if (detail.progress) {
+    lines.push('', `summary: ${oneLine(detail.progress.summary)}`);
+    if (detail.progress.nextStep) lines.push(`next: ${oneLine(detail.progress.nextStep)}`);
+    if (detail.progress.milestones.length > 0) {
+      lines.push('milestones:');
+      for (const m of detail.progress.milestones) {
+        const prefix = m.date ? `${m.date} ` : '';
+        const tail = m.detail ? `: ${oneLine(m.detail)}` : '';
+        lines.push(`  - ${prefix}${m.title}${tail}`);
+      }
+    }
+  }
+  if (detail.children.length > 0) {
+    lines.push('', 'subtopics:');
+    for (const c of detail.children) {
+      lines.push(`  - ${c.name} [${c.status}] (${c.totalSessions}, ${formatDuration(c.totalAgentTimeMs)})`);
+    }
+  }
+  if (detail.sessions.length > 0) {
+    lines.push('', 'recent sessions:');
+    for (const s of detail.sessions.slice(0, 5)) {
+      const date = formatLocal(s.lastActiveAt, timezone).slice(0, 10);
+      const label = oneLine(s.title ?? s.firstInput?.split('\n')[0]?.slice(0, 60) ?? s.id);
+      lines.push(`  - ${date}  ${label}  (${s.agent} · ${s.host} · ${s.id})`);
+    }
+  }
+  return lines.join('\n');
 }

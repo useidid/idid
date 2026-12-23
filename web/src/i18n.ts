@@ -75,7 +75,7 @@ const BUILTIN_PLUGIN_COPY: Record<string, { zhName: string; enName: string; zhDe
   idid: {
     zhName: '通用回顾助手',
     enName: 'idid Review Assistant',
-    zhDesc: '回顾跨机跨 Agent 历史会话，完成统计、归类、进展整理与周期总结。',
+    zhDesc: '回顾跨机跨 Agent 历史对话，完成统计、归类、进展整理与周期总结。',
     enDesc: 'Review AI sessions across machines and agents: stats, classification, progress tracking, and periodic reports.',
   },
   'auto-classify': {
@@ -101,6 +101,12 @@ const BUILTIN_PLUGIN_COPY: Record<string, { zhName: string; enName: string; zhDe
     enName: 'Periodic Work Report',
     zhDesc: '基于真实统计与对话记录生成大白话日报/周报/月报/年报，附可点击原文链接。',
     enDesc: 'Generate a plain-language daily, weekly, monthly, or annual report grounded in exact stats and clickable source links.',
+  },
+  'daily-plan': {
+    zhName: '今日计划',
+    enName: 'Daily Plan',
+    zhDesc: '结合昨日对话尾声与当前进行中、搁置和待开始的事情，整理 3–5 条今日优先项。',
+    enDesc: 'Combine yesterday’s wrap-up with active, stalled, and planned topics into 3–5 priorities for today.',
   },
   'self-mirror': {
     zhName: '协作习惯复盘',
@@ -168,6 +174,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
     const statusLabel = (status: TopicStatus): string => {
       switch (status) {
+        case 'planned':
+          return isEn ? 'Planned' : '待开始';
         case 'active':
           return isEn ? 'Active' : '进行中';
         case 'done':

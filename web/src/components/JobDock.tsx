@@ -299,7 +299,7 @@ export function JobDock({
           `Syncing ${getAgentMeta(syncTask.currentAgent).short}…`,
         );
       }
-      return bi('正在同步会话…', 'Syncing sessions…');
+      return bi('正在同步对话…', 'Syncing sessions…');
     }
     if (syncFailed) return bi('同步失败', 'Sync failed');
     return syncTask.addedSessions > 0
@@ -320,10 +320,10 @@ export function JobDock({
       ? `${job.pluginName} · ${runnerName}${modelPart ? ` (${modelPart})` : ''}`
       : syncRunning && syncTask?.currentHost && syncTask?.currentAgent
         ? bi(
-            `会话同步 · ${syncTask.currentHost} (${getAgentMeta(syncTask.currentAgent).short})`,
+            `对话同步 · ${syncTask.currentHost} (${getAgentMeta(syncTask.currentAgent).short})`,
             `Session Sync · ${syncTask.currentHost} (${getAgentMeta(syncTask.currentAgent).short})`,
           )
-        : bi('会话同步', 'Session Sync');
+        : bi('对话同步', 'Session Sync');
   const panelElapsed = currentTrack === 'job' ? jobElapsed : syncElapsed;
 
   return (
@@ -371,7 +371,7 @@ export function JobDock({
               onClick={() => setSelectedKey('sync')}
             >
               <span className={`job-dot ${syncRunning ? 'pulse' : ''}`} style={{ background: syncDotColor }} />
-              <span>{bi('同步会话', 'Sync')}</span>
+              <span>{bi('同步对话', 'Sync')}</span>
             </button>
           )}
         </div>

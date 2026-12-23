@@ -250,13 +250,19 @@ function shiftLocaleDataset(raw: StaticLocaleDataset, deltaMs: number, dayDiff: 
     lastRemoteSyncAt: shOpt(raw.runners.schedule.lastRemoteSyncAt),
     lastAutoCheckAt: shOpt(raw.runners.schedule.lastAutoCheckAt),
     lastAutoTriggeredAt: shOpt(raw.runners.schedule.lastAutoTriggeredAt),
+    lastDailyPlanCheckAt: shOpt(raw.runners.schedule.lastDailyPlanCheckAt ?? null),
+    lastDailyPlanTriggeredAt: shOpt(raw.runners.schedule.lastDailyPlanTriggeredAt ?? null),
   };
 
   return {
     ...raw,
     topics: {
       roots: shiftTreeNodes(raw.topics.roots, deltaMs),
-      flat: raw.topics.flat.map((t) => ({ ...t, createdAt: sh(t.createdAt) })),
+      flat: raw.topics.flat.map((t) => ({
+        ...t,
+        createdAt: sh(t.createdAt),
+        lastActiveAt: t.lastActiveAt != null ? sh(t.lastActiveAt) : null,
+      })),
     },
     topicDetails,
     topicProgress,
@@ -1294,7 +1300,7 @@ export async function staticDemoRequest<T>(
       addedSessions: 0,
       logs: [
         lang === 'zh'
-          ? '在线演示基于内置合成数据运行。本机运行 npx useidid 即可同步你自己的会话。'
+          ? '在线演示基于内置合成数据运行。本机运行 npx useidid 即可同步你自己的对话。'
           : 'Online demo runs on built-in synthetic data. Run "npx useidid" locally to sync your own sessions.',
       ],
     } as T;

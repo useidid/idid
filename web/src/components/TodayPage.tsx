@@ -14,6 +14,7 @@ import {
 } from '../api.ts';
 import type {
   CalendarSessionItem,
+  InsightItem,
   OverviewResponse,
   ScopeFilter,
   SyncProgressState,
@@ -24,6 +25,7 @@ import type {
 } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { AgentBadge, AgentMark, TopicGlyph, getAgentMeta } from './AgentBadge.tsx';
+import { parseDailyPlanStats } from './DailyPlanDrawer.tsx';
 
 const TODAY_VIEW_KEY = 'idid_today_view_v1';
 const ONBOARDING_DISMISSED_KEY = 'idid_onboarding_3step_dismissed_v1';
@@ -49,6 +51,9 @@ interface TodayPageProps {
   totalSessions?: number | null;
   classifiedSessions?: number | null;
   syncState?: SyncProgressState | null;
+  todayPlan?: InsightItem | null;
+  onOpenDailyPlan?: () => void;
+  onOpenTopics?: () => void;
   onSyncNow?: () => void;
   onOpenSettings?: () => void;
   onOpenCalendar?: () => void;
@@ -79,6 +84,9 @@ export function TodayPage({
   totalSessions = null,
   classifiedSessions = null,
   syncState = null,
+  todayPlan = null,
+  onOpenDailyPlan,
+  onOpenTopics,
   onSyncNow,
   onOpenSettings,
   onOpenCalendar,
@@ -446,6 +454,29 @@ export function TodayPage({
             <span className="num" style={{ fontSize: 13, color: 'var(--ink-3)' }}>
               {todayLabel}
             </span>
+            {syncState?.running && !syncState.initial && (
+              <span
+                data-testid="today-bg-sync-indicator"
+                title={
+                  syncState.currentHost && syncState.currentAgent
+                    ? `${syncState.currentHost} · ${getAgentMeta(syncState.currentAgent).name}`
+                    : syncState.currentAgent
+                      ? getAgentMeta(syncState.currentAgent).name
+                      : syncState.currentHost ?? bi('正在同步对话', 'Syncing sessions')
+                }
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  fontSize: 12,
+                  color: 'var(--ink-3)',
+                  marginLeft: 2,
+                }}
+              >
+                <RefreshCw size={11.5} strokeWidth={1.7} className="spin" aria-hidden="true" />
+                <span>{bi('同步中…', 'Syncing…')}</span>
+              </span>
+            )}
           </div>
 
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
@@ -469,6 +500,25 @@ export function TodayPage({
                 {bi('按事情', 'By Topic')}
               </button>
             </div>
+            {onOpenDailyPlan && (() => {
+              const planStats = parseDailyPlanStats(todayPlan?.body);
+              return (
+                <button
+                  type="button"
+                  data-testid="today-daily-plan-btn"
+                  className={`mac-btn plan-trigger ${todayPlan ? 'has-plan' : ''}`}
+                  onClick={onOpenDailyPlan}
+                >
+                  {todayPlan && <span className="plan-btn-dot" />}
+                  <span>{bi('今日计划', 'Daily Plan')}</span>
+                  {todayPlan && planStats.total > 0 && (
+                    <span className="plan-btn-cnt num">
+                      {planStats.done}/{planStats.total}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
             <button type="button" className="mac-btn" onClick={() => triggerClassify('7d')}>
               {bi('整理对话', 'Organize')}
             </button>
@@ -893,7 +943,7 @@ export function TodayPage({
             <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
               <span className="job-spinner" aria-hidden="true" />
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--ink)' }}>
-                {bi('正在首次扫描本机 AI 会话…', 'Scanning your local AI sessions…')}
+                {bi('正在首次扫描本机 AI 对话…', 'Scanning your local AI sessions…')}
               </div>
             </div>
             <div className="num" style={{ fontSize: 13, color: 'var(--ink-2)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -946,11 +996,11 @@ export function TodayPage({
         ) : totalSessions === 0 && unclassTotal === 0 ? (
           <section className="today-empty-box" data-testid="empty-onboarding-card">
             <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--ink)' }}>
-              {bi('欢迎使用 idid — 尚未发现本机 AI 会话', 'Welcome to idid — No local AI sessions yet')}
+              {bi('欢迎使用 idid — 尚未发现本机 AI 对话', 'Welcome to idid — No local AI sessions yet')}
             </div>
             <div style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.65 }}>
               {bi(
-                'idid 会自动读取本机 Claude Code、Codex、Antigravity、OpenCode、DeepSeek Harness 与 Pi 的会话记录，全部存在本地 SQLite。',
+                'idid 会自动读取本机 Claude Code、Codex、Antigravity、OpenCode、DeepSeek Harness 与 Pi 的对话记录，保存在本地 SQLite。',
                 'idid automatically reads local session logs from Claude Code, Codex, Antigravity, OpenCode, DeepSeek Harness, and Pi into a single local SQLite database.',
               )}
             </div>
@@ -1487,8 +1537,29 @@ export function TodayPage({
           aria-label={bi('搁置待续', 'Needs Attention')}
           style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
         >
-          <div className="hair-b" style={{ paddingBottom: 8, fontSize: 12, fontWeight: 500, color: 'var(--ink-3)' }}>
-            {bi('搁置待续', 'Needs Attention')}
+          <div
+            className="hair-b"
+            style={{
+              paddingBottom: 8,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: 12,
+              fontWeight: 500,
+              color: 'var(--ink-3)',
+            }}
+          >
+            <span>{bi('搁置待续', 'Needs Attention')}</span>
+            {onOpenTopics && (
+              <button
+                type="button"
+                className="mac-btn-ghost"
+                style={{ height: 22, fontSize: 11.5, padding: '0 6px', color: 'var(--ink-3)' }}
+                onClick={onOpenTopics}
+              >
+                {bi('全部事情 ›', 'All Topics ›')}
+              </button>
+            )}
           </div>
           {visibleStalled.map((t, idx) => {
             const busy = busyStalledId === t.id;

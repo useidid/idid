@@ -775,8 +775,8 @@ test('seedDemoDatabase builds realistic multi-host multi-agent dataset with 4 cu
   const fixedNow = Date.now();
   const res = seedDemoDatabase(db, { now: fixedNow, timezone: 'UTC', lang: 'en' });
   assert.ok(res.sessions >= 40, `expected rich 12-week demo dataset, got ${res.sessions} sessions`);
-  assert.equal(res.topics, 7);
-  assert.equal(res.insights, 6);
+  assert.equal(res.topics, 9);
+  assert.equal(res.insights, 7);
 
   const hosts = db.prepare('SELECT DISTINCT host FROM sessions ORDER BY host').all() as { host: string }[];
   assert.deepEqual(
@@ -935,10 +935,10 @@ test('bilingual demoDbs switches EN and ZH datasets instantly via X-Idid-Lang he
   assert.ok(demoRunners.classifiedSessions > 0);
 });
 
-test('all 10 built-in skills have standard English frontmatter and installSkills links ~/.agents, ~/.claude, ~/.codex', (t) => {
+test('all 11 built-in skills have standard English frontmatter and installSkills links ~/.agents, ~/.claude, ~/.codex', (t) => {
   const skillsDir = join(process.cwd(), 'skills');
   const plugins = listPlugins({ skillsDir, userPluginsDir: join(tmpdir(), 'idid-no-user-plugins-xyz') });
-  assert.equal(plugins.length, 10, `expected 10 built-in skills, got ${plugins.length}`);
+  assert.equal(plugins.length, 11, `expected 11 built-in skills, got ${plugins.length}`);
   for (const p of plugins) {
     assert.equal(p.name, p.id, `skill ${p.id} frontmatter name must match folder slug`);
     assert.ok(p.description.length >= 25, `skill ${p.id} needs clear English description`);
@@ -951,7 +951,7 @@ test('all 10 built-in skills have standard English frontmatter and installSkills
   const res = installSkills({ skillsDir, home: fakeHome });
   const targets = new Set(res.installed.map((x) => x.target));
   assert.deepEqual([...targets].sort(), ['agents', 'claude', 'codex']);
-  assert.equal(res.installed.length, 30);
+  assert.equal(res.installed.length, 33);
 });
 
 test('resolveReportKind and preparePluginRun map daily / weekly / monthly ranges accurately for weekly-report', () => {

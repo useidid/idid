@@ -149,6 +149,8 @@ function allowedAnalyzersForPlugin(pluginId: string): Set<string> | null {
       return new Set(['self-mirror']);
     case 'weekly-report':
       return new Set(['daily', 'weekly', 'monthly', 'yearly']);
+    case 'daily-plan':
+      return new Set(['daily-plan']);
     default:
       return null;
   }
@@ -898,6 +900,7 @@ function applyUsageDelta(current: JobTokenUsage | null, delta: ParsedUsageDelta)
 const MCP_TOOL_PHASE_LABELS: Record<string, string> = {
   list_topics: '正在查看已有事情列表…',
   overview: '正在浏览待整理对话…',
+  search_sessions: '正在检索历史对话…',
   stats: '正在读取时长与分布统计…',
   read_session: '正在细读关键对话原话…',
   read_human_inputs: '正在细读关键对话原话…',
@@ -2028,6 +2031,8 @@ export function resolveJobDisplayName(
   switch (pluginId) {
     case 'auto-classify':
       return isEn ? 'Classify New' : '归类新对话';
+    case 'daily-plan':
+      return isEn ? 'Daily Plan' : '生成今日计划';
     case 'topic-consolidate':
       return isEn ? 'Reorganize Topics' : '整理全部事情';
     case 'self-mirror':
@@ -2537,7 +2542,7 @@ export class JobManager {
       startedAt: Date.now(),
       endedAt: null,
       logs: [
-        `启动执行器：${runner.name}（${runner.path}）· 模型：${model ?? runner.defaultModelLabel}${effectiveEffortLabel ? ` · 思考：${effectiveEffortLabel}` : ''}${mode === 'continuous' ? ` · 连续分批（共 ${estimatedBatches} 批，待整理 ${initialRemaining ?? 0} 条）` : ''}`,
+        `启动 CLI：${runner.name}（${runner.path}）· 模型：${model ?? runner.defaultModelLabel}${effectiveEffortLabel ? ` · 思考：${effectiveEffortLabel}` : ''}${mode === 'continuous' ? ` · 连续分批（共 ${estimatedBatches} 批，待整理 ${initialRemaining ?? 0} 条）` : ''}`,
       ],
       runIds: [],
       createdTopicIds: [],

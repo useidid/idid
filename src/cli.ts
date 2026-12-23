@@ -11,15 +11,17 @@ import { openBrowserUrl, shouldAutoOpenBrowser } from './browser.ts';
 import { hostsToSync, ididHome, isEphemeralNpxPath, loadConfig, resolveCliEntry, resolvedScheduleConfig } from './config.ts';
 import { installSkills } from './core/plugins.ts';
 import { stats } from './core/stats.ts';
-import { compactDatabase } from './core/write.ts';
+import { topicDetail } from './core/web.ts';
+import { compactDatabase, listTopics, listTopicsCatalog } from './core/write.ts';
 import { cleanupPendingUpdateArtifacts, EXIT_FOR_UPDATE_MARKER } from './core/updater.ts';
 import { seedDemoDatabase } from './demo.ts';
 import { InputError } from './errors.ts';
 import { createMcpServer, serveStdio } from './mcp.ts';
-import { statsText } from './present.ts';
+import { resolveTopicMatch, statsText, topicDetailText, topicsCatalogText } from './present.ts';
 import { openDatabase } from './schema.ts';
 import { createHttpServer } from './server.ts';
 import { syncHosts } from './sync/run.ts';
+import type { TopicStatus } from './types.ts';
 
 const USAGE = `usage:
   idid [start|serve] [--db <file>] [--config <file>] [--port <n>] [--bind <addr>] [--tz <zone>] [--no-open]
@@ -35,6 +37,10 @@ const USAGE = `usage:
                                                         instead, under the label given with --host
   idid stats         [--db <file>] [--days <n>] [--tz <zone>]
                                                         print counts and time for the last n days
+  idid topics        [--db <file>] [--status <planned|active|done|stalled|archived>] [--tz <zone>] [--json]
+                                                        list topics with session counts and latest progress
+  idid topic         <name-or-id> [--db <file>] [--tz <zone>] [--json]
+                                                        show progress, milestones, and recent sessions for one topic
   idid compact       [--db <file>]                      clear duplicated Codex system review prompts and vacuum the database
   idid mcp           [--db <file>]                      serve the database to an agent over stdio
   idid install-skill                                    link or copy built-in skills into ~/.agents/skills, ~/.claude/skills & ~/.codex/skills
@@ -68,6 +74,8 @@ const { values, positionals } = parseArgs({
     bind: { type: 'string', default: '127.0.0.1' },
     minutes: { type: 'string', default: '15' },
     lang: { type: 'string' },
+    status: { type: 'string' },
+    json: { type: 'boolean', default: false },
   },
 });
 
@@ -285,6 +293,37 @@ const commands: Record<string, () => void | Promise<void>> = {
     console.log(statsText(stats(open(), { from: to - days * 86_400_000, to, timezone: values.tz })));
   },
 
+  topics() {
+    const rawStatus = values.status?.trim();
+    const valid = new Set<string>(['planned', 'active', 'done', 'stalled', 'archived']);
+    if (rawStatus !== undefined && !valid.has(rawStatus)) {
+      throw new InputError(`--status must be planned, active, done, stalled, or archived, got "${values.status}"`);
+    }
+    const db = open();
+    try {
+      const catalog = listTopicsCatalog(db, {
+        status: rawStatus as TopicStatus | undefined,
+        recentLimit: 3,
+      });
+      console.log(values.json ? JSON.stringify(catalog, null, 2) : topicsCatalogText(catalog, values.tz));
+    } finally {
+      db.close();
+    }
+  },
+
+  topic() {
+    const query = positionals[1]?.trim();
+    if (!query) throw new InputError('usage: idid topic <name-or-id> [--json]');
+    const db = open();
+    try {
+      const matched = resolveTopicMatch(listTopics(db), query);
+      const detail = topicDetail(db, matched.id);
+      console.log(values.json ? JSON.stringify(detail, null, 2) : topicDetailText(detail, values.tz));
+    } finally {
+      db.close();
+    }
+  },
+
   compact() {
     const dbPath = resolve(values.db);
     const totalBytes = () => {
@@ -480,6 +519,8 @@ const commands: Record<string, () => void | Promise<void>> = {
       }
       if (isDesktop) {
         void scheduler.runStartupCatchUp().finally(() => scheduler.start());
+      } else if (schedCfg.syncEnabled) {
+        void scheduler.tick().finally(() => scheduler.start());
       } else {
         scheduler.start();
       }

@@ -160,6 +160,9 @@ export interface ScheduleConfig {
   remoteSyncMinutes: number;
   autoClassify: AutoClassifySchedule;
   weeklyConsolidate?: boolean;
+  autoDailyReport?: boolean;
+  autoWeeklyReport?: boolean;
+  autoDailyPlan?: boolean;
 }
 
 export const DEFAULT_RUNNER_CONFIG: RunnerConfig = {
@@ -174,6 +177,9 @@ export const DEFAULT_SCHEDULE_CONFIG: ScheduleConfig = {
   remoteSyncMinutes: 20,
   autoClassify: 'off',
   weeklyConsolidate: false,
+  autoDailyReport: false,
+  autoWeeklyReport: false,
+  autoDailyPlan: false,
 };
 
 export interface Config {
@@ -314,6 +320,9 @@ function scheduleConfig(value: unknown, at: string): ScheduleConfig {
     'remoteSyncMinutes',
     'autoClassify',
     'weeklyConsolidate',
+    'autoDailyReport',
+    'autoWeeklyReport',
+    'autoDailyPlan',
   ]);
   return {
     syncEnabled: given.syncEnabled === undefined ? DEFAULT_SCHEDULE_CONFIG.syncEnabled : bool(given.syncEnabled, `${at}.syncEnabled`),
@@ -333,6 +342,18 @@ function scheduleConfig(value: unknown, at: string): ScheduleConfig {
       given.weeklyConsolidate === undefined
         ? Boolean(DEFAULT_SCHEDULE_CONFIG.weeklyConsolidate)
         : bool(given.weeklyConsolidate, `${at}.weeklyConsolidate`),
+    autoDailyReport:
+      given.autoDailyReport === undefined
+        ? Boolean(DEFAULT_SCHEDULE_CONFIG.autoDailyReport)
+        : bool(given.autoDailyReport, `${at}.autoDailyReport`),
+    autoWeeklyReport:
+      given.autoWeeklyReport === undefined
+        ? Boolean(DEFAULT_SCHEDULE_CONFIG.autoWeeklyReport)
+        : bool(given.autoWeeklyReport, `${at}.autoWeeklyReport`),
+    autoDailyPlan:
+      given.autoDailyPlan === undefined
+        ? Boolean(DEFAULT_SCHEDULE_CONFIG.autoDailyPlan)
+        : bool(given.autoDailyPlan, `${at}.autoDailyPlan`),
   };
 }
 

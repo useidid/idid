@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
+import { openBrowserUrl } from './browser.ts';
 import {
   AGENTS,
   CLI_RUNNERS,
@@ -130,6 +131,8 @@ export interface HttpServerOptions {
   timezone?: string;
   enableScheduler?: boolean;
   demoMode?: boolean;
+  desktop?: boolean;
+  openUrlFn?: (url: string) => void;
   demoDbs?: { en: DatabaseSync; zh: DatabaseSync };
   runnerOptions?: Pick<JobManagerOptions, 'spawnFn' | 'detectFn' | 'home'>;
   onExitForUpdate?: () => void;
@@ -245,6 +248,8 @@ export function createHttpServer(opts: HttpServerOptions): {
   startInitialLocalSync: (callbacks?: InitialSyncCallbacks) => Promise<void>;
 } {
   const defaultTz = opts.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const isDesktop = opts.desktop ?? process.env.IDID_DESKTOP === '1';
+  const openExternalUrl = opts.openUrlFn ?? openBrowserUrl;
   const repoDir = opts.repoDir ?? resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const skillsDir = opts.skillsDir ?? join(repoDir, 'skills');
   const staticDir = opts.staticDir ?? join(repoDir, 'web', 'dist');
@@ -565,7 +570,38 @@ export function createHttpServer(opts: HttpServerOptions): {
 
       // 0. GET /api/health
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, desktop: process.env.IDID_DESKTOP === '1' });
+        sendJson(res, 200, { ok: true, desktop: isDesktop });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/open-url') {
+        if (origin && !isLocalOrigin(origin)) {
+          throw new HttpError(403, 'forbidden origin');
+        }
+        if (opts.demoMode || !isDesktop) {
+          throw new HttpError(403, 'open-url is only available in desktop mode');
+        }
+        const body = await readJsonBody(req);
+        const rawUrl = body.url;
+        if (
+          typeof rawUrl !== 'string' ||
+          rawUrl.length === 0 ||
+          rawUrl.length > 2048 ||
+          /[\x00-\x1f\x7f<>"{}|\\^`;]/.test(rawUrl)
+        ) {
+          throw new InputError('url must be a valid http(s) URL without control or shell characters');
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          throw new InputError('url must be a valid http(s) URL');
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new InputError('url protocol must be http or https');
+        }
+        openExternalUrl(parsed.toString());
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -779,12 +815,12 @@ export function createHttpServer(opts: HttpServerOptions): {
 
       // 3. Topics: GET/POST /api/topics, GET/PATCH/DELETE /api/topics/:id, POST /api/topics/:id/merge, PUT /api/topics/:id/progress
       const validTopicStatus = (s: unknown): s is TopicStatus =>
-        s === 'active' || s === 'done' || s === 'stalled' || s === 'archived';
+        s === 'planned' || s === 'active' || s === 'done' || s === 'stalled' || s === 'archived';
 
       if (method === 'GET' && pathname === '/api/topics') {
         const rawStatus = nonEmpty(qs.get('status'));
         if (rawStatus !== undefined && !validTopicStatus(rawStatus)) {
-          throw new InputError(`status must be active, done, stalled, or archived`);
+          throw new InputError(`status must be planned, active, done, stalled, or archived`);
         }
         const from = parseInstant(qs.get('from'), tz);
         const to = parseInstant(qs.get('to'), tz);
@@ -1426,6 +1462,7 @@ export function createHttpServer(opts: HttpServerOptions): {
           schedule: scheduler.status(),
           jobs: jobs.list(),
           demoMode: Boolean(opts.demoMode),
+          desktop: isDesktop,
           totalSessions: Number(totalRow?.n ?? 0),
           classifiedSessions: Number(classifiedRow?.n ?? 0),
           syncState,

@@ -62,6 +62,18 @@ export function parseLocation(
     };
   }
 
+  if (cleanPath === '/topics') {
+    return {
+      route: 'topics',
+      topicId: null,
+      reviewTab,
+      reviewAnchorMs,
+      agentFilter,
+      sessionId,
+      highlightTurnId,
+    };
+  }
+
   if (cleanPath === '/reports' || cleanPath === '/report') {
     return {
       route: 'reports',
@@ -136,6 +148,8 @@ export function buildUrl(state: UrlState): string {
     path = '/reports';
   } else if (state.route === 'me') {
     path = '/insights';
+  } else if (state.route === 'topics') {
+    path = '/topics';
   } else if (state.route === 'topic' && state.topicId) {
     path = `/topics/${encodeURIComponent(state.topicId)}`;
   }

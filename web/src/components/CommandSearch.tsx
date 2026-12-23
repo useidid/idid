@@ -96,7 +96,7 @@ export function CommandSearch({ open, workScope = 'all', onClose, onSelectTopic,
         <div className="thin-scroll" style={{ flex: 1, overflowY: 'auto', padding: 6 }}>
           {!query.trim() ? (
             <div style={{ padding: '32px 16px', textAlign: 'center', fontSize: 13, color: 'var(--ink-3)' }}>
-              {bi('输入关键词检索事情、会话标题或对话原话', 'Type keywords to search topics, titles, or messages')}
+              {bi('输入关键词检索事情、标题或对话原话', 'Type keywords to search topics, titles, or messages')}
             </div>
           ) : loading ? (
             <div style={{ padding: '32px 16px', textAlign: 'center', fontSize: 13, color: 'var(--ink-3)' }}>

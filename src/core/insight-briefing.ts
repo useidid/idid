@@ -7,7 +7,7 @@ import { formatLocal, parseTime } from '../time.ts';
 import type { Ms, OutcomeState, ScopeFilter, TurnStatus } from '../types.ts';
 import { DEFAULT_MAX_IDLE_GAP_MINUTES, agentTimeBySession } from './agent-time.ts';
 import { stats } from './stats.ts';
-import { annualHighlights } from './web.ts';
+import { annualHighlights, dashboardOverview } from './web.ts';
 import { listLatestTopicProgress, listTopicsCatalog } from './write.ts';
 
 const INSIGHT_BRIEFING_PLUGINS = new Set([
@@ -866,4 +866,190 @@ export function buildYearlyReportBriefing(
   }
 
   return { year, periodStart, periodEnd, fromMs, toMs, markdown };
+}
+
+export interface DailyPlanBriefingResult {
+  todayYmd: string;
+  tomorrowYmd: string;
+  fromMs: Ms;
+  toMs: Ms;
+  markdown: string;
+}
+
+/**
+ * Packs yesterday's closing sessions + active/stalled/planned topics (with nextStep)
+ * + stalled reminders into a compact briefing so the `daily-plan` skill finishes in 1–2 turns.
+ */
+export function buildDailyPlanBriefing(
+  db: DatabaseSync,
+  opts: {
+    from?: string;
+    to?: string;
+    timezone?: string;
+    lang?: 'zh' | 'en';
+    scope?: ScopeFilter;
+    scopeConfig?: ScopeConfig;
+    now?: Ms;
+  } = {},
+): DailyPlanBriefingResult {
+  const tz = opts.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const now = opts.now ?? Date.now();
+  const isEn = opts.lang === 'en';
+  const scopeFilter: ScopeFilter = opts.scope ?? 'all';
+
+  const todayYmd = opts.from ?? formatLocal(now, tz).slice(0, 10);
+  const [ty, tm, td] = todayYmd.split('-').map(Number);
+  const tomorrowDt = new Date(Date.UTC(ty!, tm! - 1, td! + 1));
+  const defaultTomorrowYmd = `${tomorrowDt.getUTCFullYear()}-${String(tomorrowDt.getUTCMonth() + 1).padStart(2, '0')}-${String(tomorrowDt.getUTCDate()).padStart(2, '0')}`;
+  const tomorrowYmd = opts.to ?? defaultTomorrowYmd;
+  const fromMs = parseTime(todayYmd, tz);
+  const toMs = parseTime(tomorrowYmd, tz);
+
+  const resolver = scopeFilter !== 'all' ? createScopeResolver(db, opts.scopeConfig) : null;
+  const allowedIds = resolver ? resolver.matchingSessionIds(scopeFilter) : undefined;
+  const scopeClause =
+    allowedIds !== undefined
+      ? allowedIds.length === 0
+        ? ' AND 1 = 0'
+        : ' AND s.id IN (SELECT value FROM json_each(?))'
+      : '';
+  const scopeParam = allowedIds !== undefined && allowedIds.length > 0 ? [JSON.stringify(allowedIds)] : [];
+
+  const fetchRecentSessions = (winFrom: Ms, winTo: Ms) =>
+    all<{
+      id: string;
+      title: string | null;
+      agent: string;
+      host: string;
+      lastActiveAt: Ms;
+      lastStatus: TurnStatus;
+      firstInput: string | null;
+      lastConclusion: string | null;
+      summary: string | null;
+      topicName: string | null;
+    }>(
+      db,
+      `SELECT s.id,
+              s.title,
+              s.agent,
+              s.host,
+              o.last_active_at AS lastActiveAt,
+              o.last_status AS lastStatus,
+              o.first_input AS firstInput,
+              o.last_conclusion AS lastConclusion,
+              (SELECT json_extract(a.value, '$.text')
+                 FROM annotations a
+                WHERE a.session_id = s.id AND a.kind = 'summary'
+                ORDER BY a.source = 'user' DESC, a.created_at DESC LIMIT 1) AS summary,
+              (SELECT t.name
+                 FROM topic_links l JOIN topics t ON t.id = l.topic_id
+                WHERE l.session_id = s.id
+                ORDER BY l.source = 'user' DESC, l.created_at DESC LIMIT 1) AS topicName
+         FROM sessions s
+         JOIN session_overview o ON o.session_id = s.id
+        WHERE s.kind = 'main'
+          AND s.ignored = 0
+          AND o.last_active_at >= ?
+          AND o.last_active_at < ?${scopeClause}
+        ORDER BY o.last_active_at DESC
+        LIMIT 8`,
+      winFrom,
+      winTo,
+      ...scopeParam,
+    );
+
+  // Prefer yesterday; if quiet (e.g. Monday morning), widen to last 3 days + today so far.
+  let recentSessions = fetchRecentSessions(fromMs - DAY_MS, toMs);
+  let recentLabel = isEn ? 'Yesterday & Today So Far' : '昨日与今日至今对话';
+  if (recentSessions.length === 0) {
+    recentSessions = fetchRecentSessions(fromMs - 3 * DAY_MS, toMs);
+    recentLabel = isEn ? 'Recent 3 Days Sessions' : '近 3 天对话';
+  }
+
+  const catalog = listTopicsCatalog(db, { recentLimit: 1 });
+  const parentIds = new Set(catalog.map((t) => t.parentId).filter((x): x is string => x !== null));
+  const scopedTopics = catalog.filter((t) => {
+    if (resolver) {
+      const eff = resolver.resolveTopic(t.id).effectiveScope;
+      if (eff !== null && eff !== scopeFilter) return false;
+    }
+    // Skip pure L1 domain containers with 0 direct sessions and no progress text
+    if (t.parentId === null && parentIds.has(t.id) && t.sessions === 0 && !t.nextStep && !t.progressSummary) {
+      return false;
+    }
+    return t.status === 'active' || t.status === 'stalled' || t.status === 'planned';
+  });
+
+  const ov = dashboardOverview(db, {
+    from: fromMs - 7 * DAY_MS,
+    to: toMs,
+    timezone: tz,
+    scope: scopeFilter,
+    scopeConfig: opts.scopeConfig,
+    now,
+  });
+
+  const lines: string[] = [
+    isEn
+      ? `## Pre-packed Daily Plan Context (${todayYmd}, tz: ${tz})`
+      : `## 预打包今日计划上下文（${todayYmd}，时区 ${tz}）`,
+    isEn
+      ? `Target write_insight params: kind: "daily-plan", periodStart: "${todayYmd}", periodEnd: "${tomorrowYmd}", scope: "${scopeFilter}".`
+      : `write_insight 写入参数：kind: "daily-plan"、periodStart: "${todayYmd}"、periodEnd: "${tomorrowYmd}"、scope: "${scopeFilter}"。`,
+    '',
+    `### 1. ${recentLabel}`,
+  ];
+
+  if (recentSessions.length === 0) {
+    lines.push(isEn ? '- No recent sessions in the last 3 days.' : '- 近 3 天暂无对话记录。');
+  } else {
+    for (const s of recentSessions) {
+      const when = formatLocal(s.lastActiveAt, tz).slice(5, 16);
+      const label = cleanSnippet(s.title ?? s.firstInput, 64) || s.id;
+      const topicPart = s.topicName ? ` [${s.topicName}]` : '';
+      const tail = cleanSnippet(s.summary ?? s.lastConclusion, 160);
+      lines.push(`- \`${s.id}\` (${when}, ${s.agent}/${s.host}, ${s.lastStatus})${topicPart} **${label}**`);
+      if (tail) lines.push(`  - ${tail}`);
+    }
+  }
+
+  const pushTopicBucket = (
+    heading: string,
+    items: typeof scopedTopics,
+    limit: number,
+  ) => {
+    if (items.length === 0) return;
+    lines.push('', heading);
+    for (const t of items.slice(0, limit)) {
+      const last = t.lastActiveAt ? formatLocal(t.lastActiveAt, tz).slice(0, 10) : isEn ? 'no sessions' : '未开始对话';
+      const detail = cleanSnippet(t.nextStep ?? t.progressSummary, 140);
+      const latestSid = t.recentSessions[0]?.id ? ` · \`${t.recentSessions[0].id}\`` : '';
+      lines.push(`- **${t.name}** (${t.sessions}s, ${last})${latestSid}${detail ? ` — ${detail}` : ''}`);
+    }
+  };
+
+  const activeTopics = scopedTopics.filter((t) => t.status === 'active');
+  const stalledTopics = scopedTopics.filter((t) => t.status === 'stalled');
+  const plannedTopics = scopedTopics.filter((t) => t.status === 'planned');
+
+  pushTopicBucket(isEn ? '### 2. Active Topics' : '### 2. 进行中的事情', activeTopics, 10);
+  pushTopicBucket(isEn ? '### 3. Stalled Topics' : '### 3. 已搁置的事情', stalledTopics, 5);
+  pushTopicBucket(isEn ? '### 4. Planned Topics' : '### 4. 待开始的事情', plannedTopics, 6);
+
+  if (ov.stalledTopics.length > 0) {
+    lines.push('', isEn ? '### 5. Auto-Detected Stalled Alerts' : '### 5. 自动识别的搁置待续');
+    for (const st of ov.stalledTopics) {
+      const next = cleanSnippet(st.nextStep ?? st.latestSummary ?? st.latestConclusion, 120);
+      lines.push(
+        `- **${st.name}** (${st.reason}, ${st.idleDays}d) · \`${st.latestSessionId}\`${next ? ` — ${next}` : ''}`,
+      );
+    }
+  }
+
+  let markdown = lines.join('\n');
+  if (markdown.length > MAX_BRIEFING_CHARS) {
+    markdown = `${markdown.slice(0, MAX_BRIEFING_CHARS - 40)}\n…(briefing clipped to budget)`;
+  }
+
+  return { todayYmd, tomorrowYmd, fromMs, toMs, markdown };
 }

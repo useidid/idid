@@ -17,7 +17,7 @@ import {
   writeInsight,
   writeTopicProgress,
 } from './core/write.ts';
-import { topicDetail } from './core/web.ts';
+import { searchMemory, topicDetail } from './core/web.ts';
 import { loadConfig, resolvedScopeConfig } from './config.ts';
 import type { ScopeConfig } from './config.ts';
 import { InputError } from './errors.ts';
@@ -211,6 +211,36 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: 'search_sessions',
+    description:
+      'Searches topics (name), sessions (title, project, branch), and turns (input and closing reply) ' +
+      'by keyword. Returns matching hits with excerpts, sessionId, and turnId so you can drill in with read_session.',
+    inputSchema: object(
+      {
+        q: string('Keyword to search for (required, non-empty).'),
+        limit: integer('Maximum hits to return. Default 20, at most 100.'),
+        agent: FILTER.agent,
+        host: FILTER.host,
+        scope: SCOPE_FILTER,
+      },
+      ['q'],
+    ),
+    run(args, { db, scopeConfig }) {
+      const q = String(args.q ?? '').trim();
+      if (!q) throw new InputError('q must not be empty');
+      const limit = Math.max(1, Math.min(args.limit ?? 20, 100));
+      const scope: ScopeFilter = args.scope === 'work' || args.scope === 'personal' ? args.scope : 'all';
+      return searchMemory(db, {
+        q,
+        limit,
+        agent: args.agent,
+        host: args.host,
+        scope,
+        scopeConfig,
+      });
+    },
+  },
+  {
     name: 'read_session',
     description:
       'Reads one session, including the history it inherited if it was forked (own=false). ' +
@@ -332,7 +362,7 @@ const TOOLS: Tool[] = [
       'All topics with their parent, status, who set them, and how many sessions they hold. ' +
       'Pass includeCatalog=true for a token-efficient overview including lastActiveAt, existing progress summary, and recent session titles.',
     inputSchema: object({
-      status: oneOf(['active', 'done', 'stalled', 'archived'], 'Only topics in this status.'),
+      status: oneOf(['planned', 'active', 'done', 'stalled', 'archived'], 'Only topics in this status.'),
       scope: SCOPE_FILTER,
       includeCatalog: {
         type: 'boolean',
@@ -445,7 +475,7 @@ const TOOLS: Tool[] = [
       id: string('The topic to change.'),
       name: string('Topic name.'),
       parentId: { type: ['string', 'null'], description: 'Parent topic id. null: top level.' },
-      status: oneOf(['active', 'done', 'stalled', 'archived'], 'Default for a new topic: active.'),
+      status: oneOf(['planned', 'active', 'done', 'stalled', 'archived'], 'Default for a new topic: active.'),
       scope: {
         type: ['string', 'null'],
         enum: ['work', 'personal', null],

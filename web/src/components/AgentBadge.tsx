@@ -192,19 +192,55 @@ export function AgentBadge({
   );
 }
 
+const TOPIC_PALETTE = [
+  'var(--ink-3)',
+  'var(--c-blue)',
+  'var(--c-green)',
+  'var(--c-amber)',
+  'var(--c-plum)',
+  'var(--c-rose)',
+  'var(--c-teal)',
+] as const;
+
+export function topicColorVar(colorIdx: number): string {
+  if (colorIdx >= 0 && colorIdx < TOPIC_PALETTE.length) return TOPIC_PALETTE[colorIdx]!;
+  return TOPIC_PALETTE[(Math.abs(colorIdx) % 6) + 1]!;
+}
+
 export function TopicGlyph({
   status,
   colorIdx,
+  autoIdle = false,
+  size = 13,
+  ringActive = false,
 }: {
   status: TopicStatus | 'stalled';
   colorIdx: number;
+  autoIdle?: boolean;
+  size?: number;
+  ringActive?: boolean;
 }) {
+  if (status === 'planned') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }} aria-hidden="true">
+        <circle cx="8" cy="8" r="5.75" stroke="var(--ink-3)" strokeWidth="1.4" strokeDasharray="2.3 2.1" />
+      </svg>
+    );
+  }
   if (status === 'done') {
     return (
-      <svg width={13} height={13} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }} aria-hidden="true">
-        <circle cx="8" cy="8" r="6.5" stroke="var(--c-green)" strokeWidth="1.4" />
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }} aria-hidden="true">
+        <circle
+          cx="8"
+          cy="8"
+          r="6"
+          fill={ringActive ? 'var(--c-green)' : 'none'}
+          fillOpacity={ringActive ? '0.16' : undefined}
+          stroke="var(--c-green)"
+          strokeWidth="1.4"
+        />
         <path
-          d="M5.2 8.2 7.1 10.1 11 6.2"
+          d="M5.4 8.1 7.1 9.8 10.7 6.2"
           stroke="var(--c-green)"
           strokeWidth="1.5"
           strokeLinecap="round"
@@ -213,11 +249,62 @@ export function TopicGlyph({
       </svg>
     );
   }
-  if (status === 'stalled') {
+  if (status === 'archived') {
+    if (ringActive) {
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="var(--ink-3)"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+          style={{ flexShrink: 0 }}
+          aria-hidden="true"
+        >
+          <rect x="2.5" y="3" width="11" height="2.6" rx="0.8" />
+          <path d="M3.5 5.6V12a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V5.6" />
+          <line x1="6.5" y1="8.5" x2="9.5" y2="8.5" />
+        </svg>
+      );
+    }
     return (
-      <svg width={13} height={13} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }} aria-hidden="true">
-        <circle cx="8" cy="8" r="6.5" stroke="var(--c-amber)" strokeWidth="1.4" strokeDasharray="2.5 2" />
-        <path d="M6.6 5.8v4.4M9.4 5.8v4.4" stroke="var(--c-amber)" strokeWidth="1.4" strokeLinecap="round" />
+      <span
+        className={`dot-${colorIdx}`}
+        style={{
+          width: 7,
+          height: 7,
+          borderRadius: '50%',
+          display: 'inline-block',
+          flexShrink: 0,
+          opacity: 0.45,
+        }}
+      />
+    );
+  }
+  if (status === 'stalled' || autoIdle) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }} aria-hidden="true">
+        <circle
+          cx="8"
+          cy="8"
+          r="5.75"
+          stroke="var(--c-amber)"
+          strokeWidth="1.4"
+          strokeDasharray={autoIdle ? '2.6 1.8' : undefined}
+        />
+        <line x1="6.6" y1="5.7" x2="6.6" y2="10.3" stroke="var(--c-amber)" strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="9.4" y1="5.7" x2="9.4" y2="10.3" stroke="var(--c-amber)" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (ringActive) {
+    const color = topicColorVar(colorIdx);
+    return (
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }} aria-hidden="true">
+        <circle cx="8" cy="8" r="5.75" stroke={color} strokeWidth="1.4" strokeOpacity="0.45" />
+        <circle cx="8" cy="8" r="3" fill={color} />
       </svg>
     );
   }
@@ -230,7 +317,6 @@ export function TopicGlyph({
         borderRadius: '50%',
         display: 'inline-block',
         flexShrink: 0,
-        opacity: status === 'archived' ? 0.45 : 1,
       }}
     />
   );

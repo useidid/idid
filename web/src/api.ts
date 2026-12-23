@@ -9,7 +9,7 @@ declare global {
 }
 
 export type Agent = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'dsh' | 'pi' | string;
-export type TopicStatus = 'active' | 'done' | 'stalled' | 'archived';
+export type TopicStatus = 'planned' | 'active' | 'done' | 'stalled' | 'archived';
 export type WorkScope = 'work' | 'personal';
 export type ScopeFilter = 'all' | WorkScope;
 export type DefaultWorkScope = 'none' | WorkScope;
@@ -40,6 +40,7 @@ export type InsightKind =
   | 'weekly'
   | 'monthly'
   | 'yearly'
+  | 'daily-plan'
   | 'self-mirror'
   | 'topic-progress'
   | ReflectionInsightKind;
@@ -125,8 +126,16 @@ export interface Topic {
   name: string;
   status: TopicStatus;
   scope?: WorkScope | null;
+  effectiveScope?: WorkScope | null;
+  inheritedScopeFrom?: string | null;
   source: Source;
   createdAt: number;
+  directSessions?: number;
+  totalSessions?: number;
+  totalAgentTimeMs?: number;
+  lastActiveAt?: number | null;
+  nextStep?: string | null;
+  progressSummary?: string | null;
 }
 
 export interface TopicTreeNode extends Topic {
@@ -137,6 +146,8 @@ export interface TopicTreeNode extends Topic {
   totalSessions: number;
   totalAgentTimeMs: number;
   lastActiveAt: number | null;
+  nextStep?: string | null;
+  progressSummary?: string | null;
   children: TopicTreeNode[];
 }
 
@@ -567,6 +578,9 @@ export interface ScheduleConfig {
   remoteSyncMinutes: number;
   autoClassify: AutoClassifySchedule;
   weeklyConsolidate?: boolean;
+  autoDailyReport?: boolean;
+  autoWeeklyReport?: boolean;
+  autoDailyPlan?: boolean;
 }
 
 export interface SchedulerStatus {
@@ -582,6 +596,15 @@ export interface SchedulerStatus {
   lastWeeklyConsolidateCheckAt?: number | null;
   lastWeeklyConsolidateTriggeredAt?: number | null;
   lastWeeklyConsolidateSkippedReason?: string | null;
+  lastDailyReportCheckAt?: number | null;
+  lastDailyReportTriggeredAt?: number | null;
+  lastDailyReportSkippedReason?: string | null;
+  lastWeeklyReportCheckAt?: number | null;
+  lastWeeklyReportTriggeredAt?: number | null;
+  lastWeeklyReportSkippedReason?: string | null;
+  lastDailyPlanCheckAt?: number | null;
+  lastDailyPlanTriggeredAt?: number | null;
+  lastDailyPlanSkippedReason?: string | null;
 }
 
 export type JobStatus = 'running' | 'completed' | 'stopped' | 'failed' | 'cancelled';
@@ -901,7 +924,7 @@ export const api = {
     const qs = q.toString();
     return request<{ roots: TopicTreeNode[]; flat: Topic[] }>(`/api/topics${qs ? `?${qs}` : ''}`);
   },
-  createTopic: (body: { name: string; parentId?: string | null; scope?: WorkScope | null }) =>
+  createTopic: (body: { name: string; parentId?: string | null; status?: TopicStatus; scope?: WorkScope | null }) =>
     request<{ topic: Topic }>('/api/topics', { method: 'POST', body: JSON.stringify(body) }),
   updateTopic: (
     id: string,
@@ -1010,6 +1033,17 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ body }),
     }),
+  createInsight: (body: {
+    kind: InsightKind;
+    periodStart: number | string;
+    periodEnd: number | string;
+    body: string;
+    scope?: ScopeFilter;
+  }) =>
+    request<{ insight: InsightItem }>('/api/insights', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   plugins: () => request<{ plugins: PromptPlugin[] }>('/api/plugins'),
   runPlugin: (
     id: string,
@@ -1059,6 +1093,7 @@ export const api = {
       schedule: SchedulerStatus;
       jobs: RunnerJob[];
       demoMode?: boolean;
+      desktop?: boolean;
       totalSessions?: number;
       classifiedSessions?: number;
       syncState?: SyncProgressState;
@@ -1161,6 +1196,8 @@ export const api = {
     request<UpdateStatusResponse>('/api/update/apply', { method: 'POST', body: '{}' }),
   updateCancel: () =>
     request<UpdateStatusResponse>('/api/update/cancel', { method: 'POST', body: '{}' }),
+  openUrl: (url: string) =>
+    request<{ ok: boolean }>('/api/open-url', { method: 'POST', body: JSON.stringify({ url }) }),
 };
 
 /* ================= SHARED FORMATTERS ================= */

@@ -17,7 +17,7 @@ export type ToolCategory =
   | 'other';
 /** Who wrote a derived row. Automatic writers never overwrite a `user` row. */
 export type Source = 'rule' | 'model' | 'user';
-export type TopicStatus = 'active' | 'done' | 'stalled' | 'archived';
+export type TopicStatus = 'planned' | 'active' | 'done' | 'stalled' | 'archived';
 export type OutcomeState = 'active' | 'done' | 'stalled';
 export type WorkScope = 'work' | 'personal';
 export type ScopeFilter = 'all' | WorkScope;
@@ -180,6 +180,7 @@ export const WRITABLE_INSIGHT_KINDS = [
   'weekly',
   'monthly',
   'yearly',
+  'daily-plan',
   'self-mirror',
   ...REFLECTION_INSIGHT_KINDS,
 ] as const;

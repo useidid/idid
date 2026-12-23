@@ -17,13 +17,13 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { colorSlot } from '../api.ts';
+import { assignDistinctSlots, colorSlot } from '../api.ts';
 import type { TopicTreeNode, UpdateStatusResponse } from '../api.ts';
 import { useI18n } from '../i18n.ts';
 import { TopicGlyph } from './AgentBadge.tsx';
 import { IdidLogo } from './IdidLogo.tsx';
 
-export type SpaceRoute = 'today' | 'review' | 'reports' | 'me' | 'topic';
+export type SpaceRoute = 'today' | 'review' | 'reports' | 'me' | 'topics' | 'topic';
 
 interface SidebarProps {
   route: SpaceRoute;
@@ -95,6 +95,8 @@ export function Sidebar({
   };
 
   const visibleTopics = filterTree(topics);
+  const rootSlots = assignDistinctSlots(topics, (n) => n.id);
+  const rootSlotById = new Map(topics.map((n, idx) => [n.id, rootSlots[idx]!]));
 
   const isExpanded = (node: TopicTreeNode) => {
     if (expanded[node.id] !== undefined) return expanded[node.id]!;
@@ -120,7 +122,7 @@ export function Sidebar({
     const exp = isExpanded(node);
     const active = route === 'topic' && activeTopicId === node.id;
     const padLeft = node.depth === 0 ? 8 : node.depth === 1 ? 24 : 40;
-    const slot = colorSlot(node.id);
+    const slot = rootSlotById.get(node.id) ?? colorSlot(node.id);
 
     return (
       <div key={node.id}>
@@ -345,7 +347,7 @@ export function Sidebar({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <div
               style={{
-                padding: '0 10px',
+                padding: '0 6px 0 4px',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
@@ -354,7 +356,19 @@ export function Sidebar({
                 color: 'var(--ink-3)',
               }}
             >
-              <span>{bi('事情', 'Topics')}</span>
+              <button
+                type="button"
+                data-testid="nav-topics"
+                className={`side-sec-link ${route === 'topics' ? 'active' : ''}`}
+                onClick={() => {
+                  onGo('topics');
+                  onCloseDrawer?.();
+                }}
+                title={bi('查看全部事情与状态', 'View all topics and statuses')}
+              >
+                <span>{bi('事情', 'Topics')}</span>
+                <ChevronRight size={11.5} strokeWidth={2} />
+              </button>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 {hasArchived && (
                   <button

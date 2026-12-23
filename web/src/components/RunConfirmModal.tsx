@@ -288,6 +288,7 @@ export function RunConfirmModal({
     request?.pluginId === 'auto-classify' || request?.pluginId === 'topic-consolidate';
   const isInsightModal = isInsightPlugin(request?.pluginId);
   const isReportModal = request?.pluginId === 'weekly-report';
+  const isDailyPlan = request?.pluginId === 'daily-plan';
   const activePluginId = isOrganizeModal
     ? organizeTab
     : isInsightModal
@@ -443,11 +444,13 @@ export function RunConfirmModal({
       ? bi(`更新「${request.topicName ?? '事情'}」进展总结`, `Refresh "${request.topicName ?? 'Topic'}" Progress`)
       : request.pluginId === 'weekly-report'
         ? bi('生成周期报告', 'Generate Report')
-        : isMirror
-          ? bi('生成深度洞察', 'Generate Insight')
-          : plugin
-            ? pluginCopy(plugin).name
-            : request.pluginId;
+        : isDailyPlan
+          ? bi('生成今日计划', 'Generate Daily Plan')
+          : isMirror
+            ? bi('生成深度洞察', 'Generate Insight')
+            : plugin
+              ? pluginCopy(plugin).name
+              : request.pluginId;
 
   const pickRange = (counts: UnclassifiedRangeCounts | null): number | null => {
     if (!counts) return null;
@@ -482,7 +485,7 @@ export function RunConfirmModal({
       runningJobs,
       activePluginId,
       request.topicId,
-      isReportModal || isMirror ? selectedScope : undefined,
+      isReportModal || isMirror || isDailyPlan ? selectedScope : undefined,
       bi,
     );
   })();
@@ -624,7 +627,7 @@ export function RunConfirmModal({
     ? selectedCount !== null
       ? selectedCount === 0
         ? bi(
-            `${rangeText}内暂无待归类对话，可切换至更早范围继续，或切到「整理全部事情」合并重复与刷新进展。`,
+            `${rangeText}内暂无待归类对话，可扩大范围或切到「整理全部事情」。`,
             `No pending sessions in ${rangeText}. Choose a wider range or switch to Reorganize Topics.`,
           )
         : selectedUpdated > 0
@@ -642,19 +645,19 @@ export function RunConfirmModal({
         )
     : isConsolidate
       ? bi(
-          '只整理已归类的事情：合并重复、调整层级、刷新进展；开启「工作 / 个人」区分后也会顺手补标历史事情归属。未归类对话请切到「归类新对话」。',
-          'Reorganizes existing topics only: merges duplicates, tidies hierarchy, and refreshes progress (and auto-tags Work/Personal when enabled). For unclassified sessions, switch to Classify New.',
+          '整理已有事情：合并重复、调整层级并刷新进展。',
+          'Reorganizes existing topics: merges duplicates, tidies hierarchy, and refreshes progress.',
         )
       : isTopicProgress
         ? bi(
-            `读取「${request.topicName ?? '当前事情'}」下关联对话的摘要与关键回合，更新当前现状、下一步建议及阶段节点。`,
-            `Reads summaries and key turns linked to "${request.topicName ?? 'this topic'}" to update status, next step, and milestones.`,
+            `基于「${request.topicName ?? '当前事情'}」的关联对话更新现状、下一步与关键节点。`,
+            `Updates status, next step, and milestones from sessions linked to "${request.topicName ?? 'this topic'}".`,
           )
         : isMirror
           ? insightScope === 'all'
             ? bi(
-                `分析范围：${rangeText}${selectedScopeTag}。并行生成全部 4 个复盘视角（习惯与规则、时间与投入、决策与取舍、卡点与作息），各自独立入库。`,
-                `Range: ${rangeText}${selectedScopeTag}. Runs all 4 review perspectives in parallel (Habits & Rules, Time & Focus, Decisions & Trade-offs, Blockers & Habits).`,
+                `范围：${rangeText}${selectedScopeTag}，并行生成全部 4 个复盘视角。`,
+                `Range: ${rangeText}${selectedScopeTag}. Runs all 4 review perspectives in parallel.`,
               )
             : bi(
                 `分析范围：${rangeText}${selectedScopeTag}。${activeInsightOpt.zhDesc}`,
@@ -670,10 +673,15 @@ export function RunConfirmModal({
                   '请先调整开始和结束日期，确保开始日期不晚于结束日期。',
                   'Please adjust start and end dates so the start date is on or before the end date.',
                 )
-            : bi(
-                `将基于 ${rangeText} 的有效对话运行该分析。`,
-                `Will run this analysis over sessions from ${rangeText}.`,
-              );
+            : isDailyPlan
+              ? bi(
+                  `结合昨日对话尾声与当前进行中、搁置和待开始的事情${selectedScopeTag}，整理 3–5 条今日优先项。`,
+                  `Combines yesterday’s closing turns with active, stalled, and planned topics${selectedScopeTag} into 3–5 priorities for today.`,
+                )
+              : bi(
+                  `将基于 ${rangeText} 的有效对话运行该分析。`,
+                  `Will run this analysis over sessions from ${rangeText}.`,
+                );
 
   const selectedRunner = choice && choice !== 'copy' ? runners.find((r) => r.id === choice) ?? null : null;
   const activeModelsState = selectedRunner ? modelCache[selectedRunner.id] : undefined;
@@ -733,7 +741,7 @@ export function RunConfirmModal({
               `确认开始（${selectedRunner.id} · ${effectiveModelBtnText}${applicableEffort ? ` · ${applicableEffort}` : ''}）`,
               `Run (${selectedRunner.id} · ${effectiveModelBtnText}${applicableEffort ? ` · ${applicableEffort}` : ''})`,
             )
-        : bi('请选择执行器', 'Choose Runner');
+        : bi('请选择 CLI', 'Choose CLI');
 
   const handleSelectCli = (cli: CliRunnerId) => {
     setChoice(cli);
@@ -770,7 +778,7 @@ export function RunConfirmModal({
         ...(request.topicId ? { topicId: request.topicId } : {}),
         ...(request.topicName ? { topicName: request.topicName } : {}),
         ...(forceProgress ? { force: true } : {}),
-        ...(isReportModal || isMirror ? { scope: selectedScope } : {}),
+        ...(isReportModal || isMirror || isDailyPlan ? { scope: selectedScope } : {}),
       };
       if (choice === 'copy') {
         await onConfirmCopy(activePluginId, baseOpts);
@@ -1221,8 +1229,8 @@ export function RunConfirmModal({
                     }}
                   >
                     {bi(
-                      `有主机正在同步，本轮仅整理当前已入库的 ${selectedCount} 条`,
-                      `A host is currently syncing — this run will only classify the ${selectedCount} sessions already indexed.`,
+                      `有机器正在同步，本轮仅整理已入库的 ${selectedCount} 条`,
+                      `A machine is currently syncing — this run will only classify the ${selectedCount} sessions already indexed.`,
                     )}
                   </div>
                 )}
@@ -1290,7 +1298,7 @@ export function RunConfirmModal({
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>{bi('执行器', 'Runner')}</div>
+              <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-2)' }}>{bi('CLI', 'CLI')}</div>
               {!loading && runnerPickerOpen && choice !== null && (
                 <button
                   type="button"

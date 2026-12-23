@@ -161,6 +161,20 @@ export function seedDemoDatabase(db: DatabaseSync, opts: DemoSeedOptions = {}): 
     status: 'active',
     source: 'model',
   });
+  const tOpenApi = upsertTopic(db, {
+    createId: 'demo-topic-openapi',
+    name: isZh ? '接口文档自动生成' : 'OpenAPI Spec Generation',
+    parentId: tWork.id,
+    status: 'planned',
+    source: 'user',
+  });
+  const tTemplates = upsertTopic(db, {
+    createId: 'demo-topic-templates',
+    name: isZh ? '自定义复盘模板整理' : 'Custom Review Templates',
+    parentId: tSide.id,
+    status: 'planned',
+    source: 'user',
+  });
 
   const REPOS = {
     shop: { repoUrl: 'https://github.com/acme-dev/shop-api', cwd: '/Users/dev/projects/shop-api' },
@@ -1102,14 +1116,44 @@ export function seedDemoDatabase(db: DatabaseSync, opts: DemoSeedOptions = {}): 
     timezone: tz,
   });
 
-  // --- 5. Curated 4 Reflection Insights + 2 Pre-Seeded Reports (Weekly + Yesterday Daily) ---
+  writeTopicProgress(db, {
+    id: 'demo-progress-openapi',
+    topicId: tOpenApi.id,
+    summary: isZh
+      ? '计划从后端路由自动导出 OpenAPI JSON 并接入接口漂移检查。'
+      : 'Plan to export OpenAPI JSON from backend routes and wire schema drift checks.',
+    nextStep: isZh
+      ? '导出 OpenAPI JSON 并接入接口漂移检查'
+      : 'Export OpenAPI JSON and add schema drift checks in CI',
+    milestones: [],
+    source: 'user',
+    engine: 'demo-seed',
+    timezone: tz,
+  });
+
+  writeTopicProgress(db, {
+    id: 'demo-progress-templates',
+    topicId: tTemplates.id,
+    summary: isZh
+      ? '计划整理 2 个常用的自定义复盘 Skill 示例放到 ~/.idid/plugins/。'
+      : 'Plan to add 2 reusable custom review Skill templates under ~/.idid/plugins/.',
+    nextStep: isZh
+      ? '补充 2 个常用复盘 Skill 示例'
+      : 'Write 2 starter custom review Skill templates',
+    milestones: [],
+    source: 'user',
+    engine: 'demo-seed',
+    timezone: tz,
+  });
+
+  // --- 5. Curated 4 Reflection Insights + 2 Pre-Seeded Reports + Today Daily Plan ---
   const pStart30 = todayStart - 30 * DAY;
   const pEnd = now;
   const basisStats = { timezone: tz, presenceGapMinutes: 10 };
 
   const insightSpecs: {
     id: string;
-    kind: 'insight:double-loop' | 'insight:drucker' | 'insight:munger' | 'insight:aar' | 'weekly' | 'daily';
+    kind: 'insight:double-loop' | 'insight:drucker' | 'insight:munger' | 'insight:aar' | 'weekly' | 'daily' | 'daily-plan';
     periodStart?: Ms;
     periodEnd?: Ms;
     body: string;
@@ -1269,6 +1313,19 @@ export function seedDemoDatabase(db: DatabaseSync, opts: DemoSeedOptions = {}): 
             '- 接着排查运营反馈的后台订单列表慢查询，看执行计划补联合索引。',
           ].join('\n'),
         },
+        {
+          id: 'demo-daily-plan',
+          kind: 'daily-plan',
+          periodStart: todayStart,
+          periodEnd: todayStart + DAY,
+          spans: [sWebhook, sAdminQuery, sScriptsStalled, sBlogDark],
+          body: [
+            '- [x] **跑通「订单与支付稳定性」回调幂等单测** — 昨晚已补齐唯一索引，今天核对并发重试用例即可发布。',
+            '- [ ] **回归「管理后台改版」游标分页与导出 CSV** — 慢查询降到 180ms 后，补完大报表取消按钮并核对空结果筛选。',
+            '- [ ] **决定「本机效率脚本」收尾还是直接归档** — 已搁置 10 天；改成独立测试库名收尾，或直接归档清空列表。',
+            '- [ ] **选定「博客与文档站」静态托管并发布新笔记** — 暗黑模式与目录已就绪，空出 20 分钟即可上线。',
+          ].join('\n'),
+        },
       ]
     : [
         {
@@ -1424,6 +1481,19 @@ export function seedDemoDatabase(db: DatabaseSync, opts: DemoSeedOptions = {}): 
             '- Profile the slow 30-day order list query reported by support and add the missing composite index.',
           ].join('\n'),
         },
+        {
+          id: 'demo-daily-plan',
+          kind: 'daily-plan',
+          periodStart: todayStart,
+          periodEnd: todayStart + DAY,
+          spans: [sWebhook, sAdminQuery, sScriptsStalled, sBlogDark],
+          body: [
+            '- [x] **Verify "Checkout & Billing" webhook retry idempotency tests** — Unique index landed yesterday; run concurrent replay checks before deploy.',
+            '- [ ] **Finish "Dashboard Redesign" CSV cancel action & empty-filter check** — Order search is down to 180ms; wrap up export cancel UX for support.',
+            '- [ ] **Settle 10-day stalled "Local Scripts" helper** — Either switch it to an isolated seed DB name or archive it cleanly.',
+            '- [ ] **Pick static hosting for "Personal Blog & Docs"** — Dark mode and sticky TOC are ready; bind custom domain in a spare 20-minute slot.',
+          ].join('\n'),
+        },
       ];
 
   for (const ins of insightSpecs) {
@@ -1444,7 +1514,7 @@ export function seedDemoDatabase(db: DatabaseSync, opts: DemoSeedOptions = {}): 
 
   return {
     sessions: sessionCount,
-    topics: 7,
+    topics: 9,
     insights: insightSpecs.length,
     lang,
   };
